@@ -21,7 +21,7 @@ proxy, a session whose connector is not the module's own ``aiohttp.TCPConnector`
 no declared response matches (its method included) is answered by dropping the connection and
 fails the block on exit. Code that imports ``ClientSession`` directly is not intercepted.
 Create and close a session inside ``intercept``: one made before it reaches the real
-network, and one kept past the block can no longer connect.
+network, and one kept past the server's block can no longer connect.
 
 Test infrastructure only; nothing under ``src/`` imports it.
 """

@@ -2329,8 +2329,12 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
         # Day 1: empty (skip), Day 2: auth error (abort)
         async with _served_url(self.retrieve_hass_conf["hass_url"]) as server:
             server.get(urls[0], payload=[], status=200)
-            # Days 2 and 3 would both be usable: only the 401 can abort.
-            server.get(urls[1], status=401)
+            # Days 2 and 3 both carry usable data: only the 401 can abort.
+            server.get(
+                urls[1],
+                status=401,
+                payload=self._make_partial_day_data("2024-01-02", "sensor.test_power"),
+            )
             server.get(
                 urls[2], payload=self._make_partial_day_data("2024-01-03", "sensor.test_power")
             )
@@ -2908,11 +2912,8 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
     async def test_post_data_extended(self, mock_aio_open):
         self.rh.get_data_from_file = False
         # Every POST goes to a controlled response: four successes, then one 503 below
-        hass = urlparse(self.retrieve_hass_conf["hass_url"])
-        server = await self.enterAsyncContext(HttpTestServer(**{hass.scheme: (hass.hostname,)}))
-        self.enterContext(server.intercept(retrieve_hass))
-        # Registered last, so the session is closed first, even when the test fails
-        await self.enterAsyncContext(self.rh)
+        # asyncTearDown closes the session before this cleanup stops the server
+        server = await self.enterAsyncContext(_served_url(self.retrieve_hass_conf["hass_url"]))
         states_url = re.compile(r".*/states/.*")
         for _ in range(4):
             server.post(states_url, status=200)
