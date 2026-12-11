@@ -445,7 +445,10 @@ class TestRestUnchangedSensorState(unittest.TestCase):
             [("500", "2026-02-20T00:00:00+00:00"), ("520", "2026-02-20T06:10:00+00:00")]
         )
         self.assertEqual(frame.index[-1], pd.Timestamp("2026-02-20 10:00", tz="UTC"))
-        self.assertTrue((frame["sensor.load"].iloc[6:] == 520.0).all())
+        self.assertAlmostEqual(
+            frame.loc[pd.Timestamp("2026-02-20 06:00", tz="UTC"), "sensor.load"], 516.6666666667
+        )
+        self.assertTrue((frame["sensor.load"].iloc[7:] == 520.0).all())
 
     def test_unavailable_last_state_is_not_held(self):
         frame = self._process(
@@ -478,9 +481,12 @@ class TestRestUnchangedSensorState(unittest.TestCase):
             self._process(rows, is_last_day=False, day="2026-02-19").index[-1],
             pd.Timestamp("2026-02-19 06:00", tz="UTC"),
         )
-        self.assertEqual(
-            self._process(rows, day="2026-02-20").index[-1],
-            pd.Timestamp("2026-02-19 06:00", tz="UTC"),
+        # Rows of another day: the newest is the state carried into the requested day (an
+        # older Home Assistant dates it at its own last_changed, a newer one at the day's
+        # start), and the frame is the one the newer reply gives
+        pd.testing.assert_frame_equal(
+            self._process(rows, day="2026-02-20"),
+            self._process([("520", "2026-02-20T00:00:00+00:00")], day="2026-02-20"),
         )
 
 
@@ -705,8 +711,9 @@ def _ha_history(rows):
         start = pd.Timestamp(day)
         start = start.tz_localize("UTC") if start.tz is None else start.tz_convert("UTC")
         before = [state for at, state in rows if at < start]
-        out = [(start, before[-1])] if before else []
-        out += [(at, state) for at, state in rows if start <= at < start + pd.Timedelta(days=1)]
+        in_day = [(at, state) for at, state in rows if start <= at < start + pd.Timedelta(days=1)]
+        out = [(start, before[-1])] if before and (not in_day or in_day[0][0] > start) else []
+        out += in_day
         return [{"state": state, "last_changed": at.isoformat()} for at, state in out] or None
 
     return fetch
@@ -1208,6 +1215,16 @@ class _FakeResponse:
         if self.error:
             raise self.error
         return self.payload
+
+    @property
+    def content(self):
+        # The live state is read as a body of bounded size, chunk by chunk
+        return self
+
+    async def iter_chunked(self, _size):
+        if self.error:
+            raise self.error
+        yield orjson.dumps(self.payload)
 
 
 class _FakeSession:

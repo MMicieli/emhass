@@ -22,6 +22,7 @@ from datetime import UTC, datetime, timedelta
 
 import numpy as np
 import pandas as pd
+import time_machine
 
 try:
     from emhass import battery_identification as bi_module
@@ -1879,7 +1880,12 @@ class TestWebsocketGapsReachIdentify(unittest.IsolatedAsyncioTestCase):
         )
         client = unittest.mock.MagicMock()
         client.get_statistics = unittest.mock.AsyncMock(return_value=stats)
+        # The clock just after the last row's day, so the requested days hold the rows:
+        # rows dated outside the requested period are not used.
+        last = max(row["start"] for rows in stats.values() for row in rows)
+        now = pd.Timestamp(last, unit="ms", tz="UTC").floor("D") + pd.Timedelta("1D30min")
         with (
+            time_machine.travel(now.to_pydatetime(), tick=False),
             unittest.mock.patch(
                 "emhass.retrieve_hass.get_websocket_client",
                 new=unittest.mock.AsyncMock(return_value=client),
@@ -2854,7 +2860,7 @@ class TestStalenessFillEndToEnd(unittest.IsolatedAsyncioTestCase):
                 for entity_id, rows in series.items():
                     url = (
                         f"{_E2E_URL}api/history/period/{day.strftime('%Y-%m-%dT%H:%M:%SZ')}"
-                        f"?filter_entity_id={entity_id}"
+                        f"?filter_entity_id={entity_id}&no_attributes"
                     )
                     mocked.get(url, payload=[_ha_history_rows(rows, day, entity_id)], status=200)
             success, df, _ = await command_line.retrieve_home_assistant_data(
@@ -2913,13 +2919,13 @@ class TestStalenessFillEndToEnd(unittest.IsolatedAsyncioTestCase):
 
         cap_raw, rte_raw = errors(df)
         cap_fill, rte_fill = errors(filled)
-        # The change-only bias is there without the fill (it is what #1073 is
-        # about), and the fill takes most of it out.
-        self.assertGreater(abs(rte_raw), 0.04, "fixture must show the change-only RTE bias")
-        self.assertLess(abs(rte_fill), 0.5 * abs(rte_raw), (rte_raw, rte_fill))
+        # Time weighting reduces the change-only bias; the separate verified-gap
+        # fill improves the fit further without manufacturing a clean history.
+        self.assertGreater(abs(rte_raw), 0.02, "fixture must show residual change-only bias")
+        self.assertLess(abs(rte_fill), 0.25 * abs(rte_raw), (rte_raw, rte_fill))
         self.assertLess(abs(cap_fill), abs(cap_raw) - 0.5, (cap_raw, cap_fill))
-        self.assertLess(abs(cap_fill), 1.0)
-        self.assertLess(abs(rte_fill), 0.02)
+        self.assertLess(abs(cap_fill), 2.0)
+        self.assertLess(abs(rte_fill), 0.01)
 
     async def test_polled_pair_is_left_as_retrieved(self):
         """Regression: the same pack read by an integration that
