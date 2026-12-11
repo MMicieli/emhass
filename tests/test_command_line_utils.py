@@ -21,6 +21,7 @@ import pandas as pd
 import pytz
 import time_machine
 
+from emhass import forecast as forecast_module
 from emhass import utils
 from emhass.command_line import (
     OptimizationCache,
@@ -53,8 +54,8 @@ from emhass.command_line import (
     weather_forecast_cache,
 )
 from emhass.forecast import Forecast
-from tests.aioresponses_compat import aioresponses
 from tests.fixture_clock import FIXTURE_NOW, fixture_clock
+from tests.http_test_server import HttpTestServer
 
 # The root folder
 root = pathlib.Path(utils.get_root(__file__, num_parent=2))
@@ -2310,17 +2311,15 @@ class TestCommandLineAsyncUtils(unittest.IsolatedAsyncioTestCase):
         mock_rh = Mock()
         p_pv_forecast = pd.Series([1, 2])
         # 1. Force is_model_outdated to False so it attempts to load
-        # 2. Mock aiofiles to return bytes
-        # 3. Mock pickle.loads to raise a generic Exception (not one of the specific caught ones)
+        # 2. Make the load (state_files.load_trusted_file, which reads and unpickles the
+        #    model) raise a generic Exception (not one of the specific caught ones)
         with (
             patch("emhass.command_line.is_model_outdated", return_value=False),
-            patch("emhass.command_line.aiofiles.open") as mock_file,
-            patch("pickle.loads", side_effect=Exception("Generic catastrophe")),
+            patch(
+                "emhass.state_files.load_trusted_file",
+                side_effect=Exception("Generic catastrophe"),
+            ),
         ):
-            # Setup mock file context
-            mock_file_handle = AsyncMock()
-            mock_file.return_value.__aenter__.return_value = mock_file_handle
-            mock_file_handle.read.return_value = b"some bytes"
             # Execute
             result = await adjust_pv_forecast(
                 logger=mock_logger,
@@ -2772,12 +2771,12 @@ class TestCommandLineAsyncUtils(unittest.IsolatedAsyncioTestCase):
         open_meteo.assert_awaited()
 
     @patch("emhass.command_line.publish_json", new_callable=AsyncMock)
-    @patch("emhass.command_line.aiofiles.open")
+    @patch("emhass.state_files.read_regular_file")
     @patch("os.path.isfile")
     @patch("os.listdir")
     @patch("os.path.exists")
     async def test_publish_and_update_freq(
-        self, mock_exists, mock_listdir, mock_isfile, mock_aio_open, mock_publish_json
+        self, mock_exists, mock_listdir, mock_isfile, mock_read, mock_publish_json
     ):
         """Test the background loop helper that checks for cached entities and updates frequency."""
         input_data_dict = {}
@@ -2804,9 +2803,9 @@ class TestCommandLineAsyncUtils(unittest.IsolatedAsyncioTestCase):
         ]
         mock_isfile.return_value = True
         # Mock reading the metadata.json file
-        mock_file_handle = AsyncMock()
-        mock_file_handle.read.return_value = orjson.dumps({"lowest_time_step": 15})
-        mock_aio_open.return_value.__aenter__.return_value = mock_file_handle
+        # metadata.json is read in a worker thread (read_metadata_text, through
+        # state_files.read_regular_file)
+        mock_read.return_value = orjson.dumps({"lowest_time_step": 15})
         res = await _publish_and_update_freq(input_data_dict, entity_path, logger, current_freq)
         # publish_json should only be called for "sensor1.json", NOT
         # "metadata.json" nor the ".tmp" temp file.
@@ -2858,10 +2857,10 @@ class TestCommandLineAsyncUtils(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(res, prefix)
 
     @patch("emhass.command_line.pd.read_json")
-    @patch("emhass.command_line.aiofiles.open")
+    @patch("emhass.state_files.read_regular_file")
     @patch("os.path.isfile")
     @patch("emhass.command_line.datetime")
-    async def test_publish_json(self, mock_datetime, mock_isfile, mock_aio_open, mock_read_json):
+    async def test_publish_json(self, mock_datetime, mock_isfile, mock_read, mock_read_json):
         """Test the individual JSON file extraction and posting mechanism."""
         entity_path = pathlib.Path("/mock/entities")
         entity_file = "sensor_test.json"
@@ -2874,6 +2873,16 @@ class TestCommandLineAsyncUtils(unittest.IsolatedAsyncioTestCase):
             },
             "rh": mock_rh,
         }
+        # metadata.json is read in a worker thread (read_metadata_text, through
+        # state_files.read_regular_file): there when os.path.isfile says so
+        metadata_content = {}
+
+        def read_regular_file(path, **_kwargs):
+            if not mock_isfile.return_value:
+                raise FileNotFoundError(path)
+            return metadata_content["bytes"]
+
+        mock_read.side_effect = read_regular_file
         # Test 1: Metadata file is missing
         mock_isfile.return_value = False
         res = await publish_json(entity_file, input_data_dict, entity_path, logger)
@@ -2891,9 +2900,7 @@ class TestCommandLineAsyncUtils(unittest.IsolatedAsyncioTestCase):
                 "type_var": "custom",
             }
         }
-        mock_file_handle = AsyncMock()
-        mock_file_handle.read.return_value = orjson.dumps(mock_metadata)
-        mock_aio_open.return_value.__aenter__.return_value = mock_file_handle
+        metadata_content["bytes"] = orjson.dumps(mock_metadata)
         # Setup mocked Pandas DataFrame representing the saved sensor data
         idx = pd.date_range("2024-01-01", periods=3, freq="30min", tz="UTC")
         mock_df = pd.DataFrame({0: [100.0, 200.0, 300.0]}, index=idx)
@@ -2967,12 +2974,13 @@ class TestCommandLineAsyncUtils(unittest.IsolatedAsyncioTestCase):
         # Reaching a second iteration proves the first exception was swallowed
         # and the loop kept running.
         self.assertEqual(count, 2)
-        # The transient failure is logged (with traceback) exactly once, and the
-        # message is pinned so a future refactor cannot silently drop it.
-        logger.exception.assert_called_once()
+        # The transient failure is logged exactly once (its type; the frames at
+        # DEBUG), and the message is pinned so a future refactor cannot silently
+        # drop it.
+        logger.error.assert_called_once()
         self.assertIn(
             "continual_publish cycle failed; retrying next interval",
-            logger.exception.call_args[0][0],
+            logger.error.call_args[0][0],
         )
 
 
@@ -5847,15 +5855,20 @@ class TestWeatherCsvShorterThanGrid(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             data = pathlib.Path(tmp) / "data"
             shutil.copytree(emhass_conf["data_path"], data, ignore=shutil.ignore_patterns("*.pkl"))
-            with fixture_clock(), aioresponses() as mocked:
-                mocked.get(re.compile(r"https://api\.forecast\.solar/estimate/.*"), status=429)
-                result = await weather_forecast_cache(
-                    {**emhass_conf, "data_path": data}, params_json, "{}", logger
+            async with HttpTestServer(https=("api.forecast.solar",)) as server:
+                # A JSON body, so only the status tells this apart from a good reply
+                server.get(
+                    re.compile(r"https://api\.forecast\.solar/estimate/.*"),
+                    status=429,
+                    payload={"message": "rate limited"},
                 )
-                requests = sum(len(v) for v in mocked.requests.values())
+                with fixture_clock(), server.intercept(forecast_module):
+                    result = await weather_forecast_cache(
+                        {**emhass_conf, "data_path": data}, params_json, "{}", logger
+                    )
         self.assertIs(result, False)
         # an HTTP error is not retried, unlike a transport failure
-        self.assertEqual(requests, 1)
+        self.assertEqual(len(server.requests), 1)
 
     async def test_weather_forecast_cache_does_not_hide_a_raised_provider_failure(self):
         """A failure the provider raises is not turned into the False result."""
