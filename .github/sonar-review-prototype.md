@@ -106,3 +106,10 @@ repo-managed outputs using existing tooling. No claim of a working command until
 
 The prototype does not change existing documentation or workflows because there is no changed live
 behaviour yet. This note records the proposed contract and requirements without misleading users.
+
+## Evidence for this milestone
+
+- Python 3.12.16: 12 focused pytest tests and 18 subtests passed; the standard-library test runner also passed all 12.
+- Ruff 0.17.7: check and format passed with upstream's Python 3.12/100-column settings.
+- Six targeted offline mutations were detected: weakened revision matching, absent comment authorisation, completed-result rerun, automatic draft run, stale publication, and duplicate running request.
+- These are offline policy results, not GitHub Actions, SonarQube, security-isolation, full EMHASS suite or Sphinx build results. Full checkout and authenticated test-project access were unavailable in the execution environment.
