@@ -279,18 +279,60 @@ def _refuse_example(token: str | None, where: str) -> None:
         )
 
 
+_MERGE_TAG = "tag:yaml.org,2002:merge"
+
+
+def _count_key(node: yaml.MappingNode, name: str, memo: dict[int, int], active: set[int]) -> int:
+    """Times ``name`` is a key of ``node``, counting the keys ``<<`` brings in.
+
+    A merge that leads back to a mapping still being counted is a cycle and is
+    refused, so a cached count never depends on the path that reached it.
+    """
+    ident = id(node)
+    if ident in active:
+        raise ApiTokenError("merge keys in the secrets file refer back to themselves")
+    if ident in memo:
+        return memo[ident]
+    active.add(ident)
+    total = 0
+    for key, value in node.value:
+        if not isinstance(key, yaml.ScalarNode):
+            continue
+        if key.tag == _MERGE_TAG:
+            if isinstance(value, yaml.MappingNode):
+                merged = [value]
+            elif isinstance(value, yaml.SequenceNode):
+                merged = [v for v in value.value if isinstance(v, yaml.MappingNode)]
+            else:
+                merged = []
+            for item in merged:
+                total += _count_key(item, name, memo, active)
+        elif key.value == name:
+            total += 1
+    active.discard(ident)
+    memo[ident] = total
+    return total
+
+
 def _top_level_key_count(content: str, name: str) -> int:
     """How many times ``name`` is a key of the top-level YAML mapping in
-    ``content``, counting the keys that ``<<`` merge keys bring in."""
+    ``content``, counting the keys that ``<<`` merge keys bring in.
+
+    Counted from the node graph, not ``flatten_mapping()``, whose de-duplication
+    changed in PyYAML 6.0.5. A cyclic or absurdly deep merge raises
+    ``ApiTokenError``, so the server fails closed.
+    """
     loader = yaml.SafeLoader(content)
     try:
         node = loader.get_single_node()
         if not isinstance(node, yaml.MappingNode):
             return 0
-        loader.flatten_mapping(node)
+        try:
+            return _count_key(node, name, {}, set())
+        except RecursionError:
+            raise ApiTokenError("merge keys in the secrets file are nested too deeply") from None
     finally:
         loader.dispose()
-    return sum(1 for key, _ in node.value if isinstance(key, yaml.ScalarNode) and key.value == name)
 
 
 def read_api_token(
@@ -550,7 +592,8 @@ def _create_token(path: pathlib.Path, logger: logging.Logger) -> tuple[str, str]
     another worker, return that worker's token."""
     token = secrets.token_urlsafe(32)
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        # The data folder (DATA_PATH) is private: a folder made here is owner only
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         _remove_stale_temporaries(path.parent)
         created = _publish_exclusively(path, token)
     except OSError as e:
@@ -1185,7 +1228,7 @@ _LOGIN_PAGE = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="referrer" content="no-referrer">
+<meta name="referrer" content="same-origin">
 <title>EMHASS login</title>
 <style>
 body {{ font-family: sans-serif; max-width: 22rem; margin: 4rem auto; padding: 0 1rem; }}
@@ -1264,6 +1307,17 @@ async def require_api_token():
     return _unauthorized()
 
 
+# What a browser sends as Sec-Fetch-Dest when it opens the token page itself: a tab, or the
+# ingress iframe the Home Assistant panel shows EMHASS in (the key link navigates that frame).
+TOKEN_PAGE_DESTINATIONS = frozenset({"document", "iframe", "frame"})
+# A navigation that a service worker passes on with fetch(event.request) arrives as "empty",
+# but still with Sec-Fetch-Mode "navigate", which page script cannot set (new Request() refuses
+# mode "navigate"), so that pair is accepted too.
+WORKER_NAVIGATION_DESTINATION = "empty"
+# Who may frame the token page: its own origin only (the ingress panel), whatever
+# EMHASS_FRAME_ANCESTORS allows for the other pages.
+TOKEN_PAGE_POLICY = "sandbox; frame-ancestors 'self'"
+
 # The group every Home Assistant administrator is in (homeassistant.auth.const.GROUP_ID_ADMIN)
 ADMIN_GROUP = "system-admin"
 
@@ -1305,11 +1359,21 @@ async def api_token_page():
             403, "EMHASS >> The API token is shown through Home Assistant ingress only.\n"
         )
     mode = request.headers.get("Sec-Fetch-Mode")
-    if (mode is not None and mode.lower() != "navigate") or request.headers.get(
-        "Sec-Fetch-Site", ""
-    ).lower() == "cross-site":
+    dest = request.headers.get("Sec-Fetch-Dest")
+    navigate = mode is not None and mode.lower() == "navigate"
+    if (
+        (mode is not None and not navigate)
+        or (
+            dest is not None
+            and dest.lower() not in TOKEN_PAGE_DESTINATIONS
+            and not (navigate and dest.lower() == WORKER_NAVIGATION_DESTINATION)
+        )
+        or request.headers.get("Sec-Fetch-Site", "").lower() == "cross-site"
+    ):
         # A browser sets these and a page's script cannot change them: script in another add-on's
         # panel (the same Home Assistant origin) must not be able to read the token with fetch().
+        # Browsers send these headers to HTTPS (and localhost) origins only; elsewhere this check
+        # cannot tell a page from a script (a known limit, see docs/api_authentication.md).
         return _plain(403, "EMHASS >> Open the API token as a page, not from a script.\n")
     if not ha_administrator_request():
         return _plain(
@@ -1320,8 +1384,10 @@ async def api_token_page():
     response = _plain(200, current_token() + "\n")
     response.headers["Referrer-Policy"] = "no-referrer"
     # sandbox without allow-same-origin gives the document an opaque origin: a script on this origin
-    # (another add-on's panel) that frames or opens the page cannot read its text
-    response.headers["Content-Security-Policy"] = "sandbox"
+    # (another add-on's panel) that frames or opens the page cannot read its text. Only its own
+    # origin may frame it, also when EMHASS_FRAME_ANCESTORS lets other origins frame the UI.
+    response.headers["Content-Security-Policy"] = TOKEN_PAGE_POLICY
+    response.headers["X-Frame-Options"] = "SAMEORIGIN"
     return response
 
 

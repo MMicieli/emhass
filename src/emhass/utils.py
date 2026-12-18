@@ -12,12 +12,12 @@ import numbers
 import os
 import pathlib
 import re
-import shutil
 import ssl
 import stat
 import tempfile
 import threading
 import time
+import unicodedata
 import uuid
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -37,9 +37,13 @@ import yaml
 from plotly.subplots import make_subplots
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 
+from emhass import state_files
 from emhass.connection_manager import (
+    HASS_TIMEOUT,
     HASS_URL_UNSET_REFUSED,
+    MAX_SMALL_REPLY_BYTES,
     MIN_CONTAINED_TOKEN,
+    NO_COMPRESSION,
     OLD_PLACEHOLDER_HASS_URL,
     PLACEHOLDER_HASS_URL,
     PLACEHOLDER_URL_REFUSED,
@@ -50,6 +54,7 @@ from emhass.connection_manager import (
     is_supervisor_token_for_another_host,
     is_supervisor_url,
     is_unset_hass_url,
+    read_bounded,
 )
 from emhass.coordinator.site import (
     compile_site,
@@ -60,6 +65,69 @@ from emhass.coordinator.site import (
 
 if TYPE_CHECKING:
     from emhass.machine_learning_forecaster import MLForecaster
+
+SUPERVISOR_CONFIG_UNUSABLE = (
+    "The Supervisor API's /config reply is not a JSON object of at most 1 MiB with a time "
+    "zone and a location, so it is not used. Time zone and location come from the options, "
+    "the environment or the defaults."
+)
+
+SUPERVISOR_REDIRECT_REFUSED = (
+    "The Supervisor API answered /config with a redirect, which is not followed. Time zone "
+    "and location come from the options, the environment or the defaults."
+)
+
+SUPERVISOR_CONFIG_UNREACHABLE = (
+    "The Supervisor API's /config could not be read ({error}; EMHASS waits at most "
+    f"{HASS_TIMEOUT.total:.0f} s). Time zone and location come from the options, the "
+    "environment or the defaults."
+)
+
+# What build_secrets reads from the Supervisor's /config, and the JSON types each may be
+_SUPERVISOR_CONFIG_KEYS = {
+    "time_zone": (str,),
+    "latitude": (int, float),
+    "longitude": (int, float),
+    "elevation": (int, float),
+}
+
+
+def _is_supervisor_config(config) -> bool:
+    """True when ``config`` is an object holding a time zone text and the location as
+    numbers, the keys build_secrets reads without a default."""
+    return isinstance(config, dict) and all(
+        isinstance(config.get(key), types) and not isinstance(config.get(key), bool)
+        for key, types in _SUPERVISOR_CONFIG_KEYS.items()
+    )
+
+
+async def _supervisor_config(url: str, headers: dict, logger: logging.Logger) -> dict | None:
+    """The Supervisor's /config reply, or None when it is not usable (logged).
+
+    :raises TimeoutError, aiohttp.ClientError: when it cannot be read.
+    """
+    async with aiohttp.ClientSession(timeout=HASS_TIMEOUT) as session:
+        # A redirect is not followed: the token goes to the configured host only, and
+        # the configuration is read from its reply.
+        async with session.get(
+            url, headers=headers, allow_redirects=False, timeout=HASS_TIMEOUT
+        ) as response:
+            if 300 <= response.status < 400:
+                logger.warning(SUPERVISOR_REDIRECT_REFUSED)
+                return None
+            if not 200 <= response.status < 300:
+                logger.warning("Error obtaining secrets from Home Assistant Supervisor API")
+                return None
+            body = await read_bounded(response, MAX_SMALL_REPLY_BYTES)
+    try:
+        config = orjson.loads(body) if body else None
+    except orjson.JSONDecodeError:
+        config = None
+    if not _is_supervisor_config(config):
+        logger.warning(SUPERVISOR_CONFIG_UNUSABLE)
+        return None
+    return config
+
 
 pd.options.plotting.backend = "plotly"
 
@@ -114,9 +182,17 @@ def get_logger(
     logger.fileSetting = save_to_file
     if save_to_file:
         if os.path.isdir(emhass_conf["data_path"]):
-            ch = logging.FileHandler(emhass_conf["data_path"] / "logger_emhass.log")
+            # A file that cannot be opened (a folder in its place): the console, one ERROR
+            ch = (
+                state_files.log_file_handler(
+                    pathlib.Path(emhass_conf["data_path"]) / "logger_emhass.log",
+                    emhass_conf,
+                    logger,
+                )
+                or logging.StreamHandler()
+            )
         else:
-            raise Exception("Unable to access data_path: " + emhass_conf["data_path"])
+            raise Exception("Unable to access data_path: " + str(emhass_conf["data_path"]))
     else:
         ch = logging.StreamHandler()
     if logging_level == "DEBUG":
@@ -1521,6 +1597,9 @@ def compile_heat_topology(topology: dict) -> dict:
         "operating_hours_of_each_deferrable_load": operating_hours,
         "set_deferrable_load_single_constant": [False] * num_loads,
         "set_deferrable_startup_penalty": startup_penalty,
+        "deferrable_power_change_cost": [0.0] * num_loads,
+        "def_previous_power": [0.0] * num_loads,
+        "def_previous_power_valid": [False] * num_loads,
         "deferrable_load_max_cost": [0.0] * num_loads,
         "set_deferrable_max_startups": max_startups,
         "start_timesteps_of_each_deferrable_load": [0] * num_loads,
@@ -1600,6 +1679,9 @@ _TOPOLOGY_REPLACED_KEYS = frozenset(
         "cost_forecast_per_deferrable_load",
         "set_deferrable_load_single_constant",
         "set_deferrable_startup_penalty",
+        "deferrable_power_change_cost",
+        "def_previous_power",
+        "def_previous_power_valid",
         "deferrable_load_max_cost",
         "set_deferrable_max_startups",
         "operating_hours_of_each_deferrable_load",
@@ -1707,6 +1789,9 @@ def _extend_optim_conf_with_compiled_topology(
         "operating_hours_of_each_deferrable_load": 0,
         "set_deferrable_load_single_constant": False,
         "set_deferrable_startup_penalty": 0.0,
+        "deferrable_power_change_cost": 0.0,
+        "def_previous_power": 0.0,
+        "def_previous_power_valid": False,
         "deferrable_load_max_cost": 0.0,
         "set_deferrable_max_startups": 0,
         "start_timesteps_of_each_deferrable_load": 0,
@@ -1741,6 +1826,8 @@ def _extend_optim_conf_with_compiled_topology(
         ("def_current_on_timesteps", 0),
         ("def_current_off_timesteps", 0),
         ("def_current_power", 0.0),
+        ("def_previous_power", 0.0),
+        ("def_previous_power_valid", False),
         ("def_current_operating_timesteps", 0),
     ):
         existing = optim_conf.get(key)
@@ -2221,8 +2308,17 @@ def update_params_with_ha_config(
         "ZAR": "Rand",
         # Add more as needed
     }
-    if "currency" in ha_config.keys():
-        ha_config["currency"] = currency_to_symbol.get(ha_config["currency"], "Unknown")
+    currency = ha_config.get("currency")
+    if "currency" in ha_config and not isinstance(currency, str):
+        # Home Assistant's configuration is read as it came: a currency that is not a
+        # text (null, a number, a list, an object) is no currency, as if it were not there
+        logging.getLogger(__name__).warning(
+            "Home Assistant's configuration has a currency that is not a text value; "
+            "using the default currency"
+        )
+        currency = None
+    if currency is not None:
+        ha_config["currency"] = currency_to_symbol.get(currency, "Unknown")
     else:
         ha_config["currency"] = "€"
 
@@ -3911,10 +4007,11 @@ async def treat_runtimeparams(
                 default=default,
                 cast=caster,
             )
-        # model_type becomes part of the model's file name, whether the request
-        # or the saved configuration supplied it
-        if params["passed_data"]["model_type"] is not None:
-            validate_runtime_file_name("model_type", params["passed_data"]["model_type"])
+        # model_type becomes part of the model's file name and is shown on the results
+        # page, whether the request or the saved configuration supplied it
+        check_model_type(
+            params["passed_data"]["model_type"], set_type, runtimeparams, params, logger
+        )
         # config_defaults.json always supplies var_model, and a GUI save writes that stock
         # value back to config.json. An unset or stock var_model follows the configured
         # load sensor, so a custom sensor_power_load_no_var_loads is the forecaster input (#1208).
@@ -4467,6 +4564,74 @@ async def treat_runtimeparams(
                     final_num_def_loads,
                     logger,
                 )
+            # def_previous_power is an optional MPC reference, not the hard
+            # def_current_power pin. Keep its power and validity as per-call
+            # arrays so cache hits can update them without rebuilding the model.
+            # A missing value is unknown, never an assumed transition from zero.
+            previous_raw = runtime_source.get("def_previous_power")
+            valid_raw = runtime_source.get("def_previous_power_valid")
+
+            def _as_runtime_list(value, name):
+                if isinstance(value, str):
+                    try:
+                        value = orjson.loads(value)
+                    except Exception as err:
+                        raise RuntimeParamError(f"{name} must be a number or list") from err
+                if isinstance(value, list):
+                    return list(value)
+                if value is None:
+                    return []
+                return [value] * final_num_def_loads
+
+            previous_values = _as_runtime_list(previous_raw, "def_previous_power")
+            validity_values = _as_runtime_list(valid_raw, "def_previous_power_valid")
+            previous_power = [0.0] * final_num_def_loads
+            previous_valid = [False] * final_num_def_loads
+            if previous_raw is not None:
+                for k, value in enumerate(previous_values[:final_num_def_loads]):
+                    if value is None:
+                        continue
+                    if isinstance(value, bool):
+                        raise RuntimeParamError(
+                            f"def_previous_power must contain watts from 0 to {MAX_LOAD_NUMBER:g}"
+                        )
+                    try:
+                        watts = float(value)
+                    except (TypeError, ValueError, OverflowError) as err:
+                        raise RuntimeParamError(
+                            f"def_previous_power must contain watts from 0 to {MAX_LOAD_NUMBER:g}"
+                        ) from err
+                    if not np.isfinite(watts) or watts < 0 or watts > MAX_LOAD_NUMBER:
+                        raise RuntimeParamError(
+                            f"def_previous_power must contain watts from 0 to {MAX_LOAD_NUMBER:g}"
+                        )
+                    previous_power[k] = watts
+                    previous_valid[k] = True
+            if valid_raw is not None:
+                for k, value in enumerate(validity_values[:final_num_def_loads]):
+                    if value is None:
+                        valid = False
+                    elif isinstance(value, bool):
+                        valid = value
+                    elif isinstance(value, int | float) and value in (0, 1):
+                        valid = bool(value)
+                    elif isinstance(value, str) and value.strip().lower() in {
+                        "true",
+                        "false",
+                    }:
+                        valid = value.strip().lower() == "true"
+                    else:
+                        raise RuntimeParamError(
+                            "def_previous_power_valid must contain true or false"
+                        )
+                    if valid and (k >= len(previous_values) or previous_values[k] is None):
+                        raise RuntimeParamError(
+                            "def_previous_power_valid cannot be true without a corresponding "
+                            "def_previous_power value"
+                        )
+                    previous_valid[k] = valid
+            optim_conf["def_previous_power"] = previous_power
+            optim_conf["def_previous_power_valid"] = previous_valid
             params["optim_conf"] = optim_conf
             # The minimum on and off times of every load, now each has its entry
             _check_run_min_time_terms(
@@ -4622,19 +4787,44 @@ _UI_DROP_TABLE_COLS = frozenset(
 )
 
 
+# The mode bar of every chart. "Share chart" (on by default in plotly.js 4) opens
+# cloud.plotly.com and posts the chart's data to it; the web UI keeps its data local.
+PLOTLY_CONFIG = {
+    "responsive": True,
+    "displaylogo": False,
+    "showSendToCloud": False,
+    "modeBarButtonsToRemove": ["sendDataToCloud"],
+}
+
+
 def _fig_to_html(fig: go.Figure, *, include_plotlyjs: bool = False) -> str:
     """Serialize a Plotly figure into responsive HTML suitable for the WebUI."""
+    has_subplot_annotations = bool(fig.layout.annotations)
+    base_top_margin = 88 if has_subplot_annotations else 64
     layout_kwargs: dict = {
         "autosize": True,
         "font": {"size": 12},
-        "title": {"x": 0.01, "xanchor": "left", "y": 0.96, "yanchor": "top", "font": {"size": 15}},
-        "margin": {"l": 85, "r": 28, "t": 72, "b": 100},
+        "modebar": {"bgcolor": "rgba(255, 255, 255, 0.75)"},
+        "title": {
+            "x": 0.01,
+            "xanchor": "left",
+            "y": 1.0,
+            "yanchor": "top",
+            "yref": "container",
+            "automargin": True,
+            "pad": {"t": 28, "b": 10},
+            "font": {"size": 15},
+        },
+        "margin": {"l": 56, "r": 18, "t": base_top_margin, "b": 48},
         "legend": {
             "orientation": "h",
-            "yanchor": "top",
-            "y": -0.22,
+            "yref": "container",
+            "y": 0.0,
+            "yanchor": "bottom",
+            "xref": "paper",
+            "x": 0.0,
             "xanchor": "left",
-            "x": 0,
+            "bgcolor": "rgba(0, 0, 0, 0)",
             "font": {"size": 11},
             "title": {"text": ""},
         },
@@ -4642,13 +4832,13 @@ def _fig_to_html(fig: go.Figure, *, include_plotlyjs: bool = False) -> str:
     if fig.layout.height is None:
         layout_kwargs["height"] = 460
     fig.update_layout(**layout_kwargs)
-    fig.update_xaxes(automargin=True, title_standoff=14)
-    fig.update_yaxes(automargin=True, title_standoff=14)
+    fig.update_xaxes(automargin=True, title_standoff=12)
+    fig.update_yaxes(automargin=True, title_standoff=12)
     return fig.to_html(
         full_html=False,
         include_plotlyjs=include_plotlyjs,
         default_width="100%",
-        config={"responsive": True, "displaylogo": False},
+        config=PLOTLY_CONFIG,
     )
 
 
@@ -5938,9 +6128,9 @@ def get_injection_dict_forecast_model_fit(df_fit_pred: pd.DataFrame, mlf: MLFore
     :return: A dictionary containing the graphs and tables in html format
     :rtype: dict
     """
-    fig = df_fit_pred.plot()
+    fig = df_fit_pred.plot(render_mode="svg")
     fig.layout.template = "presentation"
-    fig.update_yaxes(title_text=mlf.model_type)
+    fig.update_yaxes(title_text=html.escape(str(mlf.model_type)))
     fig.update_xaxes(title_text="Time")
     image_path_0 = _fig_to_html(fig, include_plotlyjs=True)
     # The dict of plots
@@ -6007,7 +6197,7 @@ def get_injection_dict_forecast_calibration(result: dict) -> dict:
     :rtype: dict
     """
     plot_df = result["plot"]
-    fig = plot_df.plot()
+    fig = plot_df.plot(render_mode="svg")
     fig.update_layout(
         title="Load Forecast Calibration — Actual vs Forecast Methods",
         template="presentation",
@@ -6786,7 +6976,19 @@ async def _load_thermal_calibration_frame(
     if not df_rt.empty:
         return df_rt, "runtime_payload"
 
-    if not get_data_from_file and db_flag(rh_conf, "use_influxdb"):
+    held = None
+    if (
+        not get_data_from_file
+        and db_flag(rh_conf, "use_influxdb")
+        and any(prefix == "influxdb" for _, prefix, _ in stored_db_logins(rh_conf))
+    ):
+        # A stored login goes only to a server confirmed for it (see server_pins)
+        from emhass import server_pins
+
+        held = await asyncio.to_thread(server_pins.refusal, emhass_conf, "influxdb", rh_conf)
+        if held:
+            logger.error(held)
+    if not get_data_from_file and db_flag(rh_conf, "use_influxdb") and not held:
         try:
             df_inf = await _fetch_influx_thermal_window(
                 rh_conf,
@@ -6820,7 +7022,10 @@ async def _load_thermal_calibration_frame(
             if not df_ha.empty:
                 return df_ha, "home_assistant"
         except Exception as exc:
-            logger.warning("HA thermal history retrieval failed (%s); using offline demo", exc)
+            # The type only: the error can quote what Home Assistant sent
+            logger.warning(
+                "HA thermal history retrieval failed (%s); using offline demo", type(exc).__name__
+            )
 
     return (
         _build_offline_demo_thermal_frame(
@@ -7463,9 +7668,9 @@ def get_injection_dict_forecast_model_tune(df_pred_optim: pd.DataFrame, mlf: MLF
     :return: A dictionary containing the graphs and tables in html format
     :rtype: dict
     """
-    fig = df_pred_optim.plot()
+    fig = df_pred_optim.plot(render_mode="svg")
     fig.layout.template = "presentation"
-    fig.update_yaxes(title_text=mlf.model_type)
+    fig.update_yaxes(title_text=html.escape(str(mlf.model_type)))
     fig.update_xaxes(title_text="Time")
     image_path_0 = _fig_to_html(fig, include_plotlyjs=True)
     # The dict of plots
@@ -7773,6 +7978,8 @@ async def build_secrets(
     # Use local supervisor API to obtain secrets from Home Assistant if hass_url in options.json is empty and SUPERVISOR_TOKEN ENV exists (provided by Home Assistant when running the container as addon)
     options = {}
     options_read = False
+    # The add-on's config.json location case, decided by server_pins.open_start (below)
+    legacy = None
     if options_path and pathlib.Path(options_path).is_file():
         async with aiofiles.open(options_path) as data:
             content = await data.read()
@@ -7835,51 +8042,44 @@ async def build_secrets(
                         logger.error(
                             f"Invalid config_path '{config_path_value}': parent directory does not exist. Keeping default config_path."
                         )
+                        legacy = "config_option_refused"
                 except Exception as e:
                     logger.warning(
                         f"Cannot set config_path '{config_path_value}' provided via options. Keeping default. Error: {e}"
                     )
+                    legacy = "config_option_refused"
             else:
-                # No config path provided via options.json, check default and legacy paths
-                # This will move the config file to the addon_config_path if it is found in the legacy location.
+                # No config path provided via options.json: the default (/config/config.json)
+                # or the legacy path (/share/config.json). Only the case is noted here;
+                # server_pins.open_start decides at the end, once the stored logins and
+                # tokens are known, whether a legacy file is moved or read in place.
+                from emhass import server_pins
+
                 logger.info(
                     "No config_path provided via options.json, checking default (/config/config.json) and legacy path (/share/config.json)."
                 )
-                default_config_path = pathlib.Path("/config/config.json")
+                default_config_path = server_pins.ADDON_CONFIG_PATH
                 default_config_dir_exists = default_config_path.parent.exists()
-                legacy_config_path = pathlib.Path("/share/config.json")
-
+                legacy_config_path = server_pins.LEGACY_SHARE_CONFIG
                 if default_config_path.is_file():
                     logger.info("Found config.json in /config, using this path for config_path.")
-                    emhass_conf["config_path"] = default_config_path
+                    legacy = "config_present"
                 elif legacy_config_path.is_file():
-                    # found legacy config path, move the file to the default addon-mode config path and use it for config_path
-                    if default_config_dir_exists:
-                        try:
-                            shutil.move(str(legacy_config_path), str(default_config_path))
-                            logger.info(
-                                f"Moved legacy config from {legacy_config_path} to {default_config_path} and using it for config_path."
-                            )
-                            emhass_conf["config_path"] = default_config_path
-                        except Exception as e:
-                            logger.warning(
-                                f"Failed to move legacy config from {legacy_config_path} to {default_config_path}: {e}"
-                            )
-                            emhass_conf["config_path"] = legacy_config_path
-                    else:
-                        logger.warning(
-                            f"Directory {default_config_path.parent} does not exist, keeping legacy config_path: {legacy_config_path}."
-                        )
-                        emhass_conf["config_path"] = legacy_config_path
+                    legacy = (
+                        "share_with_config_dir"
+                        if default_config_dir_exists
+                        else "share_no_config_dir"
+                    )
                 elif default_config_dir_exists:
                     logger.info(
                         "No legacy config.json found in /share, using addon-mode default /config/config.json for config_path."
                     )
-                    emhass_conf["config_path"] = default_config_path
+                    legacy = "none_config_dir"
                 else:
                     logger.warning(
                         f"Directory {default_config_path.parent} does not exist, keeping current legacy default"
                     )
+                    legacy = "none_no_config_dir"
 
             if (
                 not no_response
@@ -7908,19 +8108,20 @@ async def build_secrets(
                     headers = {
                         "Authorization": "Bearer " + params_secrets["long_lived_token"],
                         "content-type": "application/json",
+                        **NO_COMPRESSION,
                     }
                     # Obtain secrets from Home Assistant via API
                     logger.debug("Obtaining secrets from Home Assistant Supervisor API")
-                    async with aiohttp.ClientSession() as session:
-                        async with session.get(
-                            params_secrets["hass_url"] + "/config", headers=headers
-                        ) as response:
-                            if response.status < 400:
-                                config_hass = await response.json()
-                            else:
-                                logger.warning(
-                                    "Error obtaining secrets from Home Assistant Supervisor API"
-                                )
+                    try:
+                        config_hass = await _supervisor_config(
+                            params_secrets["hass_url"] + "/config", headers, logger
+                        )
+                    except (TimeoutError, aiohttp.ClientError) as exc:
+                        # As for an HTTP error: start with the options. The type only.
+                        logger.warning(
+                            SUPERVISOR_CONFIG_UNREACHABLE.format(error=type(exc).__name__)
+                        )
+                        config_hass = None
                 else:
                     # The Supervisor token is only for the Supervisor proxy, so it is never sent
                     # to the Home Assistant URL set in the options. Use the options instead.
@@ -8106,6 +8307,16 @@ async def build_secrets(
     ):
         logger.error(SUPERVISOR_TOKEN_REFUSED)
         params_secrets["long_lived_token"] = ""
+
+    # The web server (it always passes options_path): where a legacy config.json is read
+    # from, and the record of the servers stored logins may go to, made before the
+    # configuration is built (see server_pins)
+    if options_path:
+        from emhass import server_pins
+
+        await asyncio.to_thread(
+            server_pins.open_start, emhass_conf, params_secrets, legacy, logger, options_read
+        )
 
     return emhass_conf, params_secrets
 
@@ -8704,6 +8915,7 @@ DEF_LOAD_ARRAY_PARAMS: dict[str, bool | int | float] = {
     "set_deferrable_load_single_constant": False,
     "treat_deferrable_load_as_semi_cont": True,
     "set_deferrable_startup_penalty": 0.0,
+    "deferrable_power_change_cost": 0.0,
     "deferrable_load_max_cost": 0.0,
     "set_deferrable_max_startups": 0,
     "operating_hours_of_each_deferrable_load": 0,
@@ -8721,6 +8933,7 @@ DEF_LOAD_ARRAY_LEGACY_NAMES: dict[str, str] = {
     "set_deferrable_load_single_constant": "set_def_constant",
     "treat_deferrable_load_as_semi_cont": "treat_def_as_semi_cont",
     "set_deferrable_startup_penalty": "def_start_penalty",
+    "deferrable_power_change_cost": "deferrable_power_change_cost",
     "deferrable_load_max_cost": "deferrable_load_max_cost",
     "set_deferrable_max_startups": "set_deferrable_max_startups",
     "operating_hours_of_each_deferrable_load": "def_total_hours",
@@ -8943,6 +9156,7 @@ def _warn_if_runtime_def_array_too_short(
 BATT_ARRAY_PARAMS_PLANT_CONF: dict[str, bool | int | float] = {
     "battery_discharge_power_max": 1000,
     "battery_charge_power_max": 1000,
+    "battery_self_discharge_power": 0,
     "battery_discharge_efficiency": 0.95,
     "battery_charge_efficiency": 0.95,
     "battery_nominal_energy_capacity": 5000,
@@ -9167,8 +9381,22 @@ async def replace_file(path, content: str | bytes) -> None:
     """Write ``content`` to ``path`` through a temporary file and os.replace, so a
     reader running at the same time sees the old file or the new one, never a
     partly written one."""
-    # Replace what a symlink points to, not the link itself.
-    path = os.path.realpath(path)
+    # The private folder of a shared layout (state_files): never through a link
+    if state_files.writes_without_following(path):
+        data = content if isinstance(content, bytes) else content.encode("utf-8")
+        await asyncio.to_thread(state_files.replace_whole_sync, path, data)
+        return
+    # Outside the private folder (config.json, say): through the opened folder, never
+    # landing in the private folder whatever is swapped meanwhile (state_files)
+    if state_files.guards_outside_writes(path):
+        data = content if isinstance(content, bytes) else content.encode("utf-8")
+        await asyncio.to_thread(state_files.replace_outside_private, path, data)
+        return
+    # Replace what a symlink points to, not the link itself; never into the private
+    # folder from outside it (state_files; on paths where there are no folder descriptors)
+    target = os.path.realpath(path)
+    state_files.check_link_target(path, target)
+    path = target
     tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
     try:
         async with aiofiles.open(tmp, "wb" if isinstance(content, bytes) else "w") as f:
@@ -10344,6 +10572,7 @@ _DEF_LOAD_NUMBER_ARRAYS: dict[str, tuple[bool, float]] = {
     "nominal_power_of_deferrable_loads": (False, 0),
     "minimum_power_of_deferrable_loads": (False, 0),
     "set_deferrable_startup_penalty": (False, -MAX_LOAD_NUMBER),
+    "deferrable_power_change_cost": (False, 0),
     "deferrable_load_max_cost": (False, -MAX_LOAD_NUMBER),
     "set_deferrable_max_startups": (True, -MAX_LOAD_NUMBER),
 }
@@ -10483,6 +10712,19 @@ def read_request_load_numbers(
         ):
             continue
         values = optim_conf.get(name)
+        # The new soft preference has a natural zero default. Treat a
+        # stringified null like an omitted value, matching the resilience
+        # contract for nullable per-load runtime arrays.
+        if name == "deferrable_power_change_cost" and isinstance(values, str):
+            if values.strip().lower() == "null":
+                optim_conf[name] = 0.0
+                continue
+        if name == "deferrable_power_change_cost" and isinstance(values, list):
+            values = [
+                None if isinstance(value, str) and value.strip().lower() == "null" else value
+                for value in values
+            ]
+            optim_conf[name] = values
         if values is None or (
             not isinstance(values, list) and name != "minimum_power_of_deferrable_loads"
         ):
@@ -11001,13 +11243,18 @@ def is_valid_db_port(value) -> bool:
 
 
 def config_value_faults(
-    config: dict, defaults: dict | None = None, current: dict | None = None
+    config: dict,
+    defaults: dict | None = None,
+    current: dict | None = None,
+    saved_model_type=None,
 ) -> list[str]:
     """Faults in the settings that name files, hosts or the cost function, or that are
     outside their bounds (bounded_value_faults), or whose time grid is too long.
 
     Used when a configuration is saved, so a value that the runtime checks would
-    refuse cannot be stored instead.
+    refuse cannot be stored instead. A ``model_type`` equal to the one already saved
+    (``saved_model_type``) keeps the older rule (a file name without a path), so a
+    configuration saved back as it was read is accepted.
 
     :param defaults: What a key ``config`` leaves out is saved as (the shipped
         defaults): the time grid is counted with it.
@@ -11041,7 +11288,10 @@ def config_value_faults(
     model_type = config.get("model_type")
     if model_type is not None:
         try:
-            validate_runtime_file_name("model_type", model_type)
+            if saved_model_type is not None and model_type == saved_model_type:
+                validate_runtime_file_name("model_type", model_type)
+            else:
+                validate_model_type(model_type)
         except RuntimeParamError as exc:
             faults.append(str(exc))
     # The settings that size a run, held to the bounds a request is held to
@@ -11104,6 +11354,18 @@ def db_endpoint_changes(saved_conf: dict, new_conf: dict, logins: list) -> list[
     return changed
 
 
+def saved_model_type_warning(params: dict, logger: logging.Logger) -> None:
+    """At start: say once that the saved model_type is not a plain name. It still works
+    where it is used; the configuration page asks for a plain name when a new one is saved."""
+    model_type = ((params or {}).get("optim_conf") or {}).get("model_type")
+    if model_type is not None and model_type_fault(model_type) is not None:
+        logger.warning(
+            "The model_type setting is not a plain name " + _MODEL_TYPE_RULE + ". The ML "
+            "actions still use it; a new value saved on the configuration page has to be a "
+            "plain name"
+        )
+
+
 def data_file_path(data_path, name) -> pathlib.Path:
     """The file ``name`` inside the data folder, refused if it would land outside it.
 
@@ -11132,9 +11394,16 @@ def data_file_path(data_path, name) -> pathlib.Path:
     if not inside:
         raise refused
     path = pathlib.Path(folder) / file_name
-    # A folder (or a link to one) is not a file a caller may write or load
-    if path.is_dir():
-        raise refused
+    # A folder (or a link to one) is not a file a caller may write or load; nor is a
+    # name the file system cannot hold (too long). Path.is_dir() uses os.path.isdir()
+    # on Python 3.13+, which swallows ENAMETOOLONG, so stat the path directly.
+    try:
+        if stat.S_ISDIR(os.stat(path).st_mode):
+            raise refused
+    except FileNotFoundError:
+        pass
+    except OSError:
+        raise refused from None
     return path
 
 
@@ -11204,6 +11473,113 @@ def validate_runtime_file_name(name: str, value, suffix: str | None = None) -> s
         raise RuntimeParamError(f"{name} must not start with a dot or contain '..'")
     if suffix is not None and not value.lower().endswith(suffix.lower()):
         raise RuntimeParamError(f"{name} must end with {suffix}")
+    return value
+
+
+# What a plain model name is, for the warnings (model_type_fault)
+_MODEL_TYPE_RULE = (
+    "(up to 128 characters, starting with a letter, a digit or '_', without the characters "
+    "< > & \" ' ` / \\ : * ? | and without control or invisible characters)"
+)
+# Not in a model name: markup, a path, or what Windows refuses in a file name
+_MODEL_TYPE_REFUSED = frozenset("<>&\"'`/\\:*?|")
+_MODEL_TYPE_MAX = 128
+# In UTF-8 bytes: the model's file name (with a suffix and a temporary file's random
+# part) has to stay under the usual file system limit of 255 bytes
+_MODEL_TYPE_MAX_BYTES = 200
+# The actions that read or write a model by its model_type
+_MODEL_TYPE_ACTIONS = frozenset(
+    {
+        "forecast-model-fit",
+        "forecast-model-predict",
+        "forecast-model-tune",
+        "regressor-model-fit",
+        "regressor-model-predict",
+    }
+)
+
+
+def _model_type_used(set_type: str, runtimeparams: dict, params: dict) -> bool:
+    """Whether this action uses model_type: an ML action, or an optimization whose load
+    forecast is the ML forecaster."""
+    if set_type in _MODEL_TYPE_ACTIONS:
+        return True
+    method = runtimeparams.get("load_forecast_method")
+    if method is None:
+        method = (params.get("optim_conf") or {}).get("load_forecast_method")
+    return str(method) == "mlforecaster"
+
+
+def check_model_type(
+    model_type, set_type: str, runtimeparams: dict, params: dict, logger: logging.Logger
+) -> None:
+    """Check the model_type an action runs with, where the action uses it.
+
+    A runtime value is never a path (validate_runtime_file_name), and where the action
+    uses it, it must be a plain name (validate_model_type). A saved value is only looked
+    at where it is used, so an unrelated action never fails on it; there it keeps the
+    older rule (a file name without a path), so a setup that worked keeps working, and
+    one that is not a plain name gets a warning. The plain-name rule applies when the
+    configuration is saved with a new value.
+
+    :raises RuntimeParamError: When the value is refused.
+    """
+    if model_type is None:
+        return
+    used = _model_type_used(set_type, runtimeparams, params)
+    if "model_type" in runtimeparams:
+        if used:
+            validate_model_type(model_type)
+        else:
+            validate_runtime_file_name("model_type", model_type)
+        return
+    if not used:
+        return
+    validate_runtime_file_name("model_type", model_type)
+    if model_type_fault(model_type) is not None:
+        logger.warning(
+            "The saved model_type has characters that the configuration page no longer "
+            "accepts; save a plain name there " + _MODEL_TYPE_RULE
+        )
+
+
+def model_type_fault(value) -> str | None:
+    """Why ``value`` is not a plain model name, or None when it is one.
+
+    A plain name is 1 to 128 characters (at most 200 bytes in UTF-8), starts with a
+    letter (any script), a digit or ``_``, does not end with a space, holds no ``..``,
+    no markup or path character (``< > & " ' ` / \\ : * ? |``) and no control or other
+    invisible character."""
+    if not isinstance(value, str) or not value:
+        return "model_type must be a non-empty string"
+    if len(value) > _MODEL_TYPE_MAX:
+        return f"model_type is longer than {_MODEL_TYPE_MAX} characters"
+    if len(value.encode("utf-8", "surrogatepass")) > _MODEL_TYPE_MAX_BYTES:
+        return f"model_type is longer than {_MODEL_TYPE_MAX_BYTES} bytes in UTF-8"
+    if not (value[0].isalnum() or value[0] == "_"):
+        return "model_type must start with a letter, a digit or '_'"
+    if value != value.rstrip() or ".." in value:
+        return "model_type must not end with a space or contain '..'"
+    for char in value:
+        if char in _MODEL_TYPE_REFUSED:
+            return "model_type must not contain markup or path characters"
+        if char != " " and unicodedata.category(char)[0] in "CZ":
+            return "model_type must not contain control or invisible characters"
+    return None
+
+
+def validate_model_type(value) -> str:
+    """Check a runtime ``model_type``, or one being saved (/set-config), and return it.
+
+    It names the model's files in the data folder and is shown on the results
+    page, so it is kept to a plain name (model_type_fault). The error text never
+    holds the value.
+
+    :raises RuntimeParamError: When it is not a plain name.
+    """
+    fault = model_type_fault(value)
+    if fault is not None:
+        raise RuntimeParamError(fault)
     return value
 
 
@@ -12916,13 +13292,21 @@ def log_runtime_banner(logger, optim_conf: dict | None = None):
     When ``optim_conf`` is missing entirely (early-fail paths), falls back
     to ``cvxpy.installed_solvers()[0]``.
     """
+
+    def _resolve_ver() -> str:
+        from importlib.metadata import version as _pkg_version
+
+        import emhass
+
+        src_ver = getattr(emhass, "__version__", "")
+        return str(src_ver) if src_ver else _pkg_version("emhass")
+
     try:
         import platform as _plat
-        from importlib.metadata import version as _pkg_version
 
         import cvxpy as _cvx
 
-        _ver = _pkg_version("emhass")
+        _ver = _resolve_ver()
         if isinstance(optim_conf, dict):
             solver = str(optim_conf.get("lp_solver", "Highs"))
         else:
@@ -12935,9 +13319,7 @@ def log_runtime_banner(logger, optim_conf: dict | None = None):
         )
     except Exception as err:
         try:
-            from importlib.metadata import version as _pkg_version
-
-            _ver = _pkg_version("emhass")
+            _ver = _resolve_ver()
             logger.info(f"EMHASS {_ver} (runtime info unavailable: {err})")
         except Exception:
             logger.info("EMHASS (runtime info unavailable)")

@@ -24,6 +24,7 @@ import os
 import pathlib
 import threading
 import time
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
@@ -31,6 +32,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 import numpy as np
 import numpy.typing as npt
 
+from emhass import server_pins, state_files
 from emhass.coordinator.interface import Answer, Query
 from emhass.coordinator.master import Column, DWCoordinator, DWResult, RunOptions
 from emhass.coordinator.model import (
@@ -79,6 +81,13 @@ class EmhassOptimization(Protocol):
     fed_fallback_reason: str | None
     prob: Any  # the solved problem; its .value is the objective
     _persist_q_input: Callable[..., None]
+    # Set by each build: the semi-continuous loads that may plan a fractional
+    # remainder step (#1105), each semi-continuous load's ON level (W per
+    # slot, a cp.Parameter), and per load whether this run's remainder step is
+    # active (a cp.Parameter, 1 or 0); read by _on_level_excess
+    _semi_cont_remainder: set[int]
+    _semi_cont_on_level: dict[int, Any]
+    param_rem_active: list[Any]
 
     def perform_optimization(
         self,
@@ -133,6 +142,8 @@ RUNTIME_LOAD_LISTS = (
     "def_end_timestep",
     "def_init_temp",
     "min_power_of_deferrable_loads",
+    "def_previous_power",
+    "def_previous_power_valid",
 )
 # Inputs a participant cannot split per device yet (perform_optimization arguments).
 RUNTIME_UNSUPPORTED = (
@@ -155,6 +166,7 @@ def _per_load_keys() -> set[str]:
 
     return set(DEF_LOAD_ARRAY_PARAMS) | {
         "minimum_power_of_deferrable_loads",
+        "overhead_power_of_deferrable_loads",
         "cost_forecast_per_deferrable_load",
         "is_electric_load",
         "def_load_config",
@@ -668,7 +680,11 @@ class Layout(NamedTuple):
     model holds. `inverter`: the node EMHASS's inverter keys describe (its AC
     power is P_hybrid_inverter), or None. `grid_w`: the main meter's (import,
     export) limits in W from `site`, or None (EMHASS's own keys then).
-    `notes`: things worth a warning that do not stop the plan."""
+    `notes`: things worth a warning that do not stop the plan.
+    `load_budgets`: each deferrable_load_groups max_power held across
+    participants (as a set limit): its `names`, its loads' indices and its
+    max_power in W, checked again with the loads at their ON level
+    (`_on_level_excess`)."""
 
     groups: list[dict[str, Any]]
     submeters: tuple[SubMeter, ...]
@@ -677,6 +693,69 @@ class Layout(NamedTuple):
     inverter: str | None
     grid_w: tuple[float | None, float | None] | None
     notes: tuple[str, ...]
+    load_budgets: tuple[tuple[list[str], tuple[int, ...], float], ...] = ()
+
+
+def _on_level_excess(
+    budgets: Sequence[tuple[list[str], tuple[int, ...], float]],
+    participants: Sequence[Any],
+    plan: Mapping[str, Column],
+) -> tuple[list[str], float] | None:
+    """The first of `budgets` (Layout.load_budgets) that `plan` breaks once
+    each load with a fractional remainder step is counted at its ON level in
+    every step it runs, and by how much (W, in its worst step; None when all
+    of them hold).
+
+    The coordinator holds such a budget on the loads' step-average power. A
+    load's remainder step (#1105) averages below its ON level but draws the
+    ON level while it runs, so it can overlap another member's whole step
+    above max_power (#1398). EMHASS's default solver counts it at its ON level
+    (`Optimization._add_deferrable_group_constraints`), and so does this
+    check; a participant's relaxed solve counts its plain power, as the
+    default solver's relaxed retry does.
+
+    Only what the ON level adds is checked here, in each step: the budget's
+    excess with the ON levels less its excess at plain power (left to the
+    coordinator's breach check, within its 0.001 kWh). That is zero for a
+    plan with whole steps only, so such a plan is never declined here.
+    """
+    from emhass.optimization import FRACTIONAL_STEP_RESOLUTION
+
+    # Running, for a load with a remainder step: at least half the smallest
+    # remainder EMHASS plans (FRACTIONAL_STEP_RESOLUTION of a step at the ON
+    # level). While a remainder is active the solve's integrality tolerance is
+    # 1e-6 or less (HiGHS's own; REMAINDER_INTEGRALITY_TOL for Gurobi and
+    # CPLEX), so an off step leaves well under that. A load whose remainder is
+    # not active this run (param_rem_active) runs whole steps: not promoted.
+    running = 0.5 * FRACTIONAL_STEP_RESOLUTION
+    plain: dict[int, np.ndarray] = {}
+    on_level: dict[int, np.ndarray] = {}
+    for p in participants:
+        if not isinstance(p, EmhassParticipant) or p.key not in plan:
+            continue
+        res = plan[p.key].detail
+        relaxed = "optim_status" in res and (res["optim_status"] == "Optimal (Relaxed)").any()
+        for local, k in enumerate(p.loads):
+            w = np.asarray(res[f"P_deferrable{local}"].values, dtype=float)
+            plain[k] = on_level[k] = w
+            level = p.opt._semi_cont_on_level.get(local)
+            if (
+                relaxed
+                or level is None
+                or local not in p.opt._semi_cont_remainder
+                or not float(p.opt.param_rem_active[local].value or 0.0) > 0.0
+            ):
+                continue
+            on = np.broadcast_to(np.asarray(level.value, dtype=float), w.shape)
+            on_level[k] = np.where(w >= running * on, on, w)
+    for names, loads, max_w in budgets:
+        at_plain = sum((plain[k] for k in loads if k in plain), np.zeros(1))
+        at_on = sum((on_level[k] for k in loads if k in on_level), np.zeros(1))
+        added = np.maximum(at_on - max_w, 0.0) - np.maximum(at_plain - max_w, 0.0)
+        # 1 W: solver rounding on a whole step promoted to its ON level
+        if float(np.max(added)) > 1.0:
+            return names, float(np.max(added))
+    return None
 
 
 def _battery_members(names: list[Any]) -> list[str]:
@@ -856,6 +935,7 @@ def _site(
             )
         )
     group_limits: set[str] = set()
+    budgets: list[tuple[list[str], tuple[int, ...], float]] = []
     repeated: list[str] | None = None
     for dg in optim_conf.get("deferrable_load_groups") or []:
         names = list(dg.get("names") or [])
@@ -888,6 +968,13 @@ def _site(
             repeated = names  # the default solver holds both rows; here they share a name
         group_limits.add(limit_name)
         sets.append(SetLimit(limit_name, keys, max_import_kw=float(max_power) / 1000.0))
+        # a remote whose id the group check reads as a load (deferrable1_0) is no
+        # EMHASS load: no ON-level budget, the set limit holds the group as before
+        if all(nm in devices for nm in names):
+            # every name is one of EMHASS's devices and no battery, so deferrableN
+            budgets.append(
+                (names, tuple(int(nm[len("deferrable") :]) for nm in names), float(max_power))
+            )
     if repeated is not None:
         return (
             empty,
@@ -931,6 +1018,7 @@ def _site(
             "inverter" if subs else None,
             grid_w,
             tuple(notes),
+            tuple(budgets),
         ), None
 
     on: dict[str, list[str]] = {n: [] for n in nodes}
@@ -960,7 +1048,14 @@ def _site(
             )
         )
     return Layout(
-        layout_groups, tuple(subs_out), tuple(sets), own, inverter, grid_w, tuple(notes)
+        layout_groups,
+        tuple(subs_out),
+        tuple(sets),
+        own,
+        inverter,
+        grid_w,
+        tuple(notes),
+        tuple(budgets),
     ), None
 
 
@@ -1070,6 +1165,12 @@ def _note_no_file_lock(opt: Any) -> None:
     )
 
 
+def _open_lock_file(lock_path: pathlib.Path):
+    """The lock file, opened for reading and writing without following a link."""
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    return os.fdopen(os.open(lock_path, flags | getattr(os, "O_BINARY", 0), 0o600), "a+b")
+
+
 def _write_remote_commits(
     opt: Any, changes: dict[str, Any], expect: dict[str, Any] | None = None
 ) -> None:
@@ -1091,9 +1192,8 @@ def _write_remote_commits(
     # that runs a plan not held
     file_lock = hasattr(forecast, "_fcntl") or hasattr(forecast, "_msvcrt")
     lock_path = path.with_name(path.name + ".lock")
-    tmp = path.with_name(path.name + ".tmp")
     try:
-        with _remote_commits_lock, open(lock_path, "a+b") as lock:
+        with _remote_commits_lock, _open_lock_file(lock_path) as lock:
             if file_lock:
                 forecast._flock_acquire(lock)
             elif not _warned_no_file_lock:
@@ -1101,7 +1201,23 @@ def _write_remote_commits(
             try:
                 try:
                     current = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-                except (OSError, ValueError) as exc:
+                    if not isinstance(current, dict):
+                        # a list, or any other root, is not a record of commits:
+                        # kept aside, as JSON that is not a record is
+                        raise ValueError("not a record of commits")
+                except ValueError:
+                    # not JSON, so it never will be: kept aside for diagnosis, and
+                    # a new record started (else no commit would be recorded again)
+                    aside = path.with_name(
+                        f"{path.name}.corrupt-{int(time.time())}-{uuid.uuid4().hex[:8]}"
+                    )
+                    os.replace(path, aside)
+                    opt.logger.warning(
+                        f"site: the remotes' commits were not readable JSON; kept as {aside.name}, "
+                        "and recorded anew"
+                    )
+                    current = {}
+                except OSError as exc:
                     # there but not readable now: rewriting it would lose
                     # every other remote's record
                     opt.logger.warning(
@@ -1116,8 +1232,10 @@ def _write_remote_commits(
                         records.pop(key, None)
                     else:
                         records[key] = record
-                tmp.write_text(json.dumps(records), encoding="utf-8")
-                os.replace(tmp, path)
+                # a new temp file with a random name, never through a link
+                state_files.replace_whole_sync(
+                    path, json.dumps(records).encode("utf-8"), state_files.SHARED_MODE
+                )
             finally:
                 if file_lock:
                     forecast._flock_release(lock)
@@ -1178,11 +1296,11 @@ def _carried(
         # plan's own boundaries - never one sample per plan slot within a
         # window slot.
         held = record.get("held_slot")
-        final = (
-            plan[held]
-            if isinstance(held, int) and not isinstance(held, bool) and 0 <= held < len(plan)
-            else plan[-1]
-        )
+        if isinstance(held, int) and not isinstance(held, bool) and 0 <= held < len(plan):
+            # its later slots were never published: Home Assistant has held
+            # this slot's value since, through them as after the plan's end
+            plan = plan[: held + 1]
+        final = plan[-1]
         h = 60.0 * horizon.step_minutes
         knots = h * np.arange(len(plan) + 1)
         energy = np.concatenate([[0.0], np.cumsum(plan) * h])
@@ -1192,6 +1310,32 @@ def _carried(
         return np.diff(e) / np.diff(edges)
     except (KeyError, TypeError, ValueError, OverflowError):
         return None
+
+
+def _plan_lost(active: Any) -> bool:
+    """Whether a remote's active commit says its plan could not be read back:
+    it runs a commitment, but not one it can describe."""
+    return isinstance(active, dict) and active.get("plan_lost") is True
+
+
+def _with_held_slot(record: dict[str, Any], active: Any) -> dict[str, Any]:
+    """`record` with the slot Home Assistant holds as the remote reports it:
+    its `held_slot`, or none (the plan's last) when it reports none."""
+    held = active.get("held_slot") if isinstance(active, dict) else None
+    if isinstance(held, int) and not isinstance(held, bool):
+        return {**record, "held_slot": held}
+    return {k: v for k, v in record.items() if k != "held_slot"}
+
+
+def _saved_is(record: Any, active: Any, url: str) -> bool:
+    """Whether this coordinator's saved record of a remote is of the commit the
+    remote reports (`active`), as their commit ids show."""
+    if not isinstance(record, dict) or not isinstance(active, dict) or record.get("url") != url:
+        return False
+    ids = record.get("commit_id"), active.get("commit_id")
+    # by its id only: a horizon match does not show it is that commit (a
+    # record saved before ids were kept is not used for a lost plan)
+    return all(isinstance(i, str) for i in ids) and ids[0] == ids[1]
 
 
 def _held_plan(
@@ -1204,11 +1348,16 @@ def _held_plan(
     """What remote `key` still runs of its last plan (_carried): as it says
     itself when it answered (its active_commit - None: it runs no committed
     plan), else as this coordinator last committed it to, at that url."""
-    if rp is not None:
+    if rp is not None and not _plan_lost(rp.active_commit):
         return _carried(rp.active_commit, window, "plan_steps" in rp.features, rp.max_power_kw)
+    # not reachable, or it says its plan was lost: as this coordinator saved it
     record = saved.get(key)
     if not isinstance(record, dict) or record.get("url") != url:
         return None
+    if rp is not None and not _saved_is(record, rp.active_commit, url):
+        return None  # the lost plan is not the commit this coordinator saved
+    if rp is not None:
+        record = _with_held_slot(record, rp.active_commit)
     try:
         bound = min(float(record.get("max_power_kw", MAX_POWER_KW)), MAX_POWER_KW)
     except (TypeError, ValueError):
@@ -1261,9 +1410,19 @@ def _heard(
     time the remote cannot be reached)."""
     _set_running(running, rp.key, _held_plan(rp, rp.key, rp.url, window, saved))
     active = rp.active_commit
+    if _plan_lost(active) and _saved_is(saved.get(rp.key), active, rp.url):
+        # what it runs is this coordinator's saved record, with the slot Home
+        # Assistant holds as the remote reports it
+        kept = _with_held_slot(saved[rp.key], active)
+        if kept != saved[rp.key]:
+            observed = saved[rp.key]
+            saved[rp.key] = kept
+            if not getattr(opt, "fed_dry_run", False):
+                _write_remote_commits(opt, {rp.key: kept}, expect={rp.key: observed})
+        return
     record = (
         None
-        if active is None
+        if active is None or _plan_lost(active)  # lost, of another commit: not what it runs
         else {
             "state": active.get("state"),
             "url": rp.url,
@@ -1271,6 +1430,11 @@ def _heard(
             "max_power_kw": rp.max_power_kw,
             "horizon": active.get("horizon"),
             "plan_kw": active.get("plan_kw"),
+            **(
+                {"commit_id": active["commit_id"]}
+                if isinstance(active.get("commit_id"), str)
+                else {}
+            ),
             **(
                 {"held_slot": active["held_slot"]}
                 if isinstance(active.get("held_slot"), int)
@@ -1564,12 +1728,31 @@ def optimize(
                     participants.append(_Held(key, running[key]))
                     remote_status[key] += " (its last plan is held)"
                 continue
+            # The token as it is sent, and only to a server confirmed for it (server_pins)
+            tok = server_pins.token_value(tokens.get(secret)) if secret else None
+            held = (
+                server_pins.refusal(
+                    getattr(opt, "emhass_conf", None),
+                    "remote",
+                    g["config"].get("url"),
+                    token_name=secret,
+                )
+                if tok is not None
+                else None
+            )
+            if held:
+                log.warning(f"site: the remote solver {key!r}: {held}")
+                remote_status[key] = "declined: its server is not confirmed (see the log)"
+                if key in running:
+                    participants.append(_Held(key, running[key]))
+                    remote_status[key] = f"{remote_status[key]} (its last plan is held)"[:200]
+                continue
             try:
                 rp = RemoteParticipant(
                     key,
                     g["config"]["url"],
                     window,
-                    token=tokens.get(secret) if secret else None,
+                    token=tok,
                     timeout=REMOTE_TIMEOUT_S,
                     commit_wait_s=REMOTE_COMMIT_WAIT_S,
                     trusted_network=bool(g["config"].get("trusted_network", False)),
@@ -1706,6 +1889,17 @@ def optimize(
             # priced it, and its on/off plans could not fit
             _decline(opt, f"the coordinator's plan exceeds a limit by {breach:.3f} kWh")
             return None
+        over = _on_level_excess(layout.load_budgets, participants, r.plan)
+        if over is not None:
+            # The default solver holds the budget with a remainder step at its
+            # load's ON level (#1398)
+            names, watts = over
+            _decline(
+                opt,
+                f"the coordinator's plan exceeds the max_power of deferrable_load_groups "
+                f"{names} by {watts:.0f} W with a remainder step at its load's ON level",
+            )
+            return None
 
         res = _results(
             opt,
@@ -1775,6 +1969,13 @@ def optimize(
                 "max_power_kw": rp.max_power_kw,
                 "horizon": rp.window.to_dict(),
                 "plan_kw": [float(x) for x in np.asarray(chosen.power, dtype=float)],
+                # the commit's id, as the remote names it back (active_commit)
+                **(
+                    {"commit_id": chosen.detail["query_id"]}
+                    if isinstance(chosen.detail, dict)
+                    and isinstance(chosen.detail.get("query_id"), str)
+                    else {}
+                ),
             }
             # at once: a crash keeps it
             _write_remote_commits(opt, {rp.key: saved_commits[rp.key]})

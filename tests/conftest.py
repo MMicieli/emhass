@@ -79,3 +79,46 @@ def _no_plan_stepper_left(monkeypatch):
     finally:
         participant_api._steppers.clear()
     assert not stuck, f"{len(stuck)} plan stepper(s) did not stop"
+
+
+@pytest.fixture(autouse=True)
+def _isolated_state_files():
+    """Keep process-wide state_files folder registrations and signing keys from
+    leaking from one test into later tests."""
+    from emhass import state_files
+
+    saved = (
+        state_files._no_follow_folders,
+        state_files._private_folders,
+        dict(state_files._keys),
+        state_files._said_no_private,
+    )
+    state_files._no_follow_folders = ()
+    state_files._private_folders = ()
+    state_files._keys.clear()
+    state_files._said_no_private = False
+    try:
+        yield
+    finally:
+        (
+            state_files._no_follow_folders,
+            state_files._private_folders,
+            keys,
+            state_files._said_no_private,
+        ) = saved
+        state_files._keys.clear()
+        state_files._keys.update(keys)
+
+
+@pytest.fixture(autouse=True)
+def _server_pins_process_state():
+    """A test starts as a process that never started a web server (emhass.server_pins
+    keeps whether this one did, and whether its start wrote the record), and leaves it so."""
+    try:
+        from emhass import server_pins
+    except ImportError:  # a version without it
+        yield
+        return
+    server_pins.reset_process_state()
+    yield
+    server_pins.reset_process_state()

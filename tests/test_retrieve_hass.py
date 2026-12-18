@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import copy
 import datetime
 import inspect
@@ -33,7 +34,7 @@ from emhass import retrieve_hass, utils
 from emhass.command_line import _retrieve_from_hass
 from emhass.retrieve_hass import RetrieveHass
 from emhass.utils import get_days_list, get_logger, get_yaml_parse
-from tests.aioresponses_compat import aioresponses
+from tests.http_test_server import HttpTestServer
 
 # The root folder
 root = pathlib.Path(utils.get_root(__file__, num_parent=2))
@@ -48,6 +49,20 @@ emhass_conf["associations_path"] = emhass_conf["root_path"] / "data/associations
 
 # create logger
 logger, ch = get_logger(__name__, emhass_conf, save_to_file=False)
+
+
+@contextlib.asynccontextmanager
+async def _served(*, http=(), https=(), trusted=True):
+    """Serve the hosts to ``emhass.retrieve_hass`` from a loopback test server."""
+    async with HttpTestServer(http=http, https=https, trusted=trusted) as server:
+        with server.intercept(retrieve_hass):
+            yield server
+
+
+def _served_url(url):
+    """``_served`` for the scheme and host of ``url``."""
+    parts = urlparse(url)
+    return _served(**{parts.scheme: (parts.hostname,)})
 
 
 class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
@@ -214,26 +229,28 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
         days_list = get_days_list(1)
         var_list = [self.retrieve_hass_conf["sensor_power_load_no_var_loads"]]
         test_url = "http://mock.invalid/history"
-        with aioresponses() as mocked, self.assertLogs(logger, level="ERROR") as logs:
-            mocked.get(test_url, status=401, repeat=True)
-            response = await self.rh.get_data(days_list, var_list, test_url=test_url)
+        async with _served_url(test_url) as server:
+            server.get(test_url, status=401, repeat=True)
+            with self.assertLogs(logger, level="ERROR") as logs:
+                response = await self.rh.get_data(days_list, var_list, test_url=test_url)
         self.assertFalse(response)
         # Only the HTTP 401 branch logs this; a connection error logs "Network error" instead
         self.assertTrue(any("TOKEN/KEY is invalid or missing" in line for line in logs.output))
-        self.assertIn(("GET", test_url), [(m, str(u)) for m, u in mocked.requests])
+        self.assertIn(("GET", test_url), server.requests)
 
     # Test with html mock response
     async def test_get_data_mock(self):
-        with aioresponses() as mocked:
+        async with _served_url(self.retrieve_hass_conf["hass_url"]) as server:
             test_data_path = emhass_conf["data_path"] / "test_response_get_data_get_method.json"
 
             async with aiofiles.open(test_data_path, "rb") as f:
                 data = orjson.loads(await f.read())
-            days_list = get_days_list(1)
+            # The two UTC days the fixture's rows fall in (2022-10-19 19:00 to
+            # 2022-10-20 18:55): rows dated outside a requested day are not used.
+            days_list = pd.date_range("2022-10-19", periods=2, freq="D", tz="UTC")
             var_list = [self.retrieve_hass_conf["sensor_power_load_no_var_loads"]]
-            # with aioresponses() as mocked:
             get_url = self.retrieve_hass_conf["hass_url"]
-            mocked.get(get_url, payload=data, repeat=True)
+            server.get(get_url, payload=data, repeat=True)
             await self.rh.get_data(
                 days_list,
                 var_list,
@@ -1849,8 +1866,8 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
     @patch("emhass.retrieve_hass.get_websocket_client")
     async def test_get_ha_config(self, mock_get_ws):
         # Test REST API success
-        with aioresponses() as mocked:
-            mocked.get(
+        async with _served_url(self.retrieve_hass_conf["hass_url"]) as server, self.rh:
+            server.get(
                 self.retrieve_hass_conf["hass_url"] + "api/config",
                 payload={"time_zone": "Europe/Paris", "currency": "EUR"},
                 status=200,
@@ -1861,10 +1878,12 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.rh.ha_config["time_zone"], "Europe/Paris")
 
         # Test REST API failure (401)
-        with aioresponses() as mocked:
-            mocked.get(
+        async with _served_url(self.retrieve_hass_conf["hass_url"]) as server, self.rh:
+            # A usable body, so only the status marks the reply as a failure.
+            server.get(
                 self.retrieve_hass_conf["hass_url"] + "api/config",
                 status=401,
+                payload={"time_zone": "Europe/Paris"},
             )
             result = await self.rh.get_ha_config()
             self.assertFalse(result)
@@ -2197,30 +2216,32 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
     async def test_get_data_rest_api_errors(self):
         days_list = pd.date_range(start="2024-01-01", periods=1, freq="D", tz="UTC")
         var_list = ["sensor.test"]
-        url = (
-            self.retrieve_hass_conf["hass_url"]
-            + "api/history/period/"
-            + days_list[0].isoformat()
-            + "?filter_entity_id=sensor.test"
-        )
+        url = self._partial_day_url(days_list[0], "sensor.test")
 
         # Test Connection Error (Exception)
-        with aioresponses() as mocked:
-            mocked.get(url, exception=Exception("Network down"))
-            result = await self.rh._get_data_rest_api(days_list, var_list)
+        async with _served_url(url):
+            with patch.object(
+                aiohttp.ClientSession, "get", side_effect=Exception("Network down")
+            ) as get:
+                result = await self.rh._get_data_rest_api(days_list, var_list)
+            get.assert_called_once()
             self.assertFalse(result)
 
-        # Test 401 Unauthorized
-        with aioresponses() as mocked:
-            mocked.get(url, status=401)
+        # Test 401 Unauthorized (with usable data, so only the status fails it)
+        async with _served_url(url) as server:
+            server.get(
+                url, status=401, payload=self._make_partial_day_data("2024-01-01", "sensor.test")
+            )
             result = await self.rh._get_data_rest_api(days_list, var_list)
             self.assertFalse(result)
+            self.assertEqual(server.requests, [("GET", url)])
 
         # Test Empty JSON Response — all days empty should still fail
-        with aioresponses() as mocked:
-            mocked.get(url, payload=[], status=200)
+        async with _served_url(url) as server:
+            server.get(url, payload=[], status=200)
             result = await self.rh._get_data_rest_api(days_list, var_list)
             self.assertFalse(result)
+            self.assertEqual(server.requests, [("GET", url)])
 
     async def test_get_data_rest_api_skips_empty_days(self):
         """Test that days with no data are skipped gracefully instead of aborting."""
@@ -2231,7 +2252,9 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
         # Build URLs for each day
         base_url = self.retrieve_hass_conf["hass_url"] + "api/history/period/"
         urls = [
-            base_url + day.strftime("%Y-%m-%dT%H:%M:%SZ") + "?filter_entity_id=sensor.test_power"
+            base_url
+            + day.strftime("%Y-%m-%dT%H:%M:%SZ")
+            + "?filter_entity_id=sensor.test_power&no_attributes"
             for day in days_list
         ]
 
@@ -2252,13 +2275,13 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
                 )
             return [records]  # HA wraps per-entity in a list
 
-        with aioresponses() as mocked:
+        async with _served_url(self.retrieve_hass_conf["hass_url"]) as server:
             # Day 1: empty (sensor didn't exist yet)
-            mocked.get(urls[0], payload=[], status=200)
+            server.get(urls[0], payload=[], status=200)
             # Day 2: has data
-            mocked.get(urls[1], payload=make_day_data("2024-01-02"), status=200)
+            server.get(urls[1], payload=make_day_data("2024-01-02"), status=200)
             # Day 3: has data
-            mocked.get(urls[2], payload=make_day_data("2024-01-03"), status=200)
+            server.get(urls[2], payload=make_day_data("2024-01-03"), status=200)
 
             result = await self.rh._get_data_rest_api(days_list, var_list)
             # Should succeed with partial data
@@ -2276,13 +2299,15 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
 
         base_url = self.retrieve_hass_conf["hass_url"] + "api/history/period/"
         urls = [
-            base_url + day.strftime("%Y-%m-%dT%H:%M:%SZ") + "?filter_entity_id=sensor.test_power"
+            base_url
+            + day.strftime("%Y-%m-%dT%H:%M:%SZ")
+            + "?filter_entity_id=sensor.test_power&no_attributes"
             for day in days_list
         ]
 
-        with aioresponses() as mocked:
+        async with _served_url(self.retrieve_hass_conf["hass_url"]) as server:
             for url in urls:
-                mocked.get(url, payload=[], status=200)
+                server.get(url, payload=[], status=200)
 
             result = await self.rh._get_data_rest_api(days_list, var_list)
             # All days empty → should fail
@@ -2295,14 +2320,24 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
 
         base_url = self.retrieve_hass_conf["hass_url"] + "api/history/period/"
         urls = [
-            base_url + day.strftime("%Y-%m-%dT%H:%M:%SZ") + "?filter_entity_id=sensor.test_power"
+            base_url
+            + day.strftime("%Y-%m-%dT%H:%M:%SZ")
+            + "?filter_entity_id=sensor.test_power&no_attributes"
             for day in days_list
         ]
 
         # Day 1: empty (skip), Day 2: auth error (abort)
-        with aioresponses() as mocked:
-            mocked.get(urls[0], payload=[], status=200)
-            mocked.get(urls[1], status=401)
+        async with _served_url(self.retrieve_hass_conf["hass_url"]) as server:
+            server.get(urls[0], payload=[], status=200)
+            # Days 2 and 3 both carry usable data: only the 401 can abort.
+            server.get(
+                urls[1],
+                status=401,
+                payload=self._make_partial_day_data("2024-01-02", "sensor.test_power"),
+            )
+            server.get(
+                urls[2], payload=self._make_partial_day_data("2024-01-03", "sensor.test_power")
+            )
 
             result = await self.rh._get_data_rest_api(days_list, var_list)
             self.assertFalse(result)
@@ -2327,7 +2362,9 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
 
     def _partial_day_url(self, day, var):
         base_url = self.retrieve_hass_conf["hass_url"] + "api/history/period/"
-        return base_url + day.strftime("%Y-%m-%dT%H:%M:%SZ") + f"?filter_entity_id={var}"
+        return (
+            base_url + day.strftime("%Y-%m-%dT%H:%M:%SZ") + f"?filter_entity_id={var}&no_attributes"
+        )
 
     async def test_get_data_rest_api_keep_partial_days_keeps_day(self):
         """T1 (#1061): with keep_partial_days on, a day with SOME variables present
@@ -2342,21 +2379,21 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
         if "keep_partial_days" in inspect.signature(self.rh._get_data_rest_api).parameters:
             kwargs["keep_partial_days"] = True
 
-        with aioresponses() as mocked:
+        async with _served_url(self.retrieve_hass_conf["hass_url"]) as server:
             # Day 1: var_a has data, var_b has none for this day
-            mocked.get(
+            server.get(
                 self._partial_day_url(days_list[0], var_a),
                 payload=self._make_partial_day_data("2024-01-01", var_a),
                 status=200,
             )
-            mocked.get(self._partial_day_url(days_list[0], var_b), payload=[], status=200)
+            server.get(self._partial_day_url(days_list[0], var_b), payload=[], status=200)
             # Day 2: both variables have data
-            mocked.get(
+            server.get(
                 self._partial_day_url(days_list[1], var_a),
                 payload=self._make_partial_day_data("2024-01-02", var_a),
                 status=200,
             )
-            mocked.get(
+            server.get(
                 self._partial_day_url(days_list[1], var_b),
                 payload=self._make_partial_day_data("2024-01-02", var_b),
                 status=200,
@@ -2385,19 +2422,19 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
         var_b = "sensor.var_b"
         var_list = [var_a, var_b]
 
-        with aioresponses() as mocked:
-            mocked.get(
+        async with _served_url(self.retrieve_hass_conf["hass_url"]) as server:
+            server.get(
                 self._partial_day_url(days_list[0], var_a),
                 payload=self._make_partial_day_data("2024-01-01", var_a),
                 status=200,
             )
-            mocked.get(self._partial_day_url(days_list[0], var_b), payload=[], status=200)
-            mocked.get(
+            server.get(self._partial_day_url(days_list[0], var_b), payload=[], status=200)
+            server.get(
                 self._partial_day_url(days_list[1], var_a),
                 payload=self._make_partial_day_data("2024-01-02", var_a),
                 status=200,
             )
-            mocked.get(
+            server.get(
                 self._partial_day_url(days_list[1], var_b),
                 payload=self._make_partial_day_data("2024-01-02", var_b),
                 status=200,
@@ -2427,17 +2464,17 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
         if "keep_partial_days" in inspect.signature(self.rh._get_data_rest_api).parameters:
             kwargs["keep_partial_days"] = True
 
-        with aioresponses() as mocked:
+        async with _served_url(self.retrieve_hass_conf["hass_url"]) as server:
             # Day 1: both variables missing
-            mocked.get(self._partial_day_url(days_list[0], var_a), payload=[], status=200)
-            mocked.get(self._partial_day_url(days_list[0], var_b), payload=[], status=200)
+            server.get(self._partial_day_url(days_list[0], var_a), payload=[], status=200)
+            server.get(self._partial_day_url(days_list[0], var_b), payload=[], status=200)
             # Day 2: both variables have data
-            mocked.get(
+            server.get(
                 self._partial_day_url(days_list[1], var_a),
                 payload=self._make_partial_day_data("2024-01-02", var_a),
                 status=200,
             )
-            mocked.get(
+            server.get(
                 self._partial_day_url(days_list[1], var_b),
                 payload=self._make_partial_day_data("2024-01-02", var_b),
                 status=200,
@@ -2471,25 +2508,25 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
             minutes=15 * (last_day_records - 1)
         )
 
-        with aioresponses() as mocked:
-            mocked.get(
+        async with _served_url(self.retrieve_hass_conf["hass_url"]) as server:
+            server.get(
                 self._partial_day_url(days_list[0], var_a),
                 payload=self._make_partial_day_data("2024-01-01", var_a),
                 status=200,
             )
-            mocked.get(
+            server.get(
                 self._partial_day_url(days_list[0], var_b),
                 payload=self._make_partial_day_data("2024-01-01", var_b),
                 status=200,
             )
-            mocked.get(
+            server.get(
                 self._partial_day_url(days_list[1], var_a),
                 payload=self._make_partial_day_data(
                     "2024-01-02", var_a, num_records=last_day_records
                 ),
                 status=200,
             )
-            mocked.get(self._partial_day_url(days_list[1], var_b), payload=[], status=200)
+            server.get(self._partial_day_url(days_list[1], var_b), payload=[], status=200)
 
             result = await self.rh._get_data_rest_api(days_list, var_list, **kwargs)
 
@@ -2615,9 +2652,9 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
     async def _rest_with_payloads(self, payloads, **kwargs):
         days_list = pd.date_range(start="2024-01-01", periods=2, freq="D", tz="UTC")
         var_list = sorted({var for _, var in payloads})
-        with aioresponses() as mocked:
+        async with _served_url(self.retrieve_hass_conf["hass_url"]) as server:
             for (date, var), payload in payloads.items():
-                mocked.get(
+                server.get(
                     self._partial_day_url(pd.Timestamp(date, tz="UTC"), var),
                     payload=payload,
                     status=200,
@@ -2875,10 +2912,11 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
     async def test_post_data_extended(self, mock_aio_open):
         self.rh.get_data_from_file = False
         # Every POST goes to a controlled response: four successes, then one 503 below
-        mocked = self.enterContext(aioresponses())
+        # asyncTearDown closes the session before this cleanup stops the server
+        server = await self.enterAsyncContext(_served_url(self.retrieve_hass_conf["hass_url"]))
         states_url = re.compile(r".*/states/.*")
         for _ in range(4):
-            mocked.post(states_url, status=200)
+            server.post(states_url, status=200)
 
         # Setup mock file context for save_entities=True
         mock_f = AsyncMock()
@@ -2922,54 +2960,40 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
         self.assertIn("unit_load_cost_forecasts", data["attributes"])
         self.assertTrue(response.ok)
 
-        # Test save_entities=True
-        # Save old path to restore later
+        # Test save_entities=True, in a folder of the test's own
         original_path = self.rh.emhass_conf["data_path"]
-        try:
-            self.rh.emhass_conf["data_path"] = pathlib.Path("/tmp")
-
-            # Mock os.path.isfile to return False (triggers new metadata file creation)
-            with patch("os.path.isfile", return_value=False):
-                # Mock pathlib.Path.mkdir to avoid file system errors, and
-                # os.replace since aiofiles.open is mocked (no real temp file is
-                # written for the atomic metadata commit to move into place).
-                with patch("pathlib.Path.mkdir"), patch("os.replace") as mock_replace:
-                    # FIX: Pass dont_post=True to bypass network failure and force response_ok=True
-                    # This ensures the save_entities logic block is actually reached
-                    response, data = await self.rh.post_data(
-                        data_df,
-                        idx,
-                        entity_id,
-                        "power",
-                        "W",
-                        "PV",
-                        "power",
-                        save_entities=True,
-                        dont_post=True,
-                    )
-                    # Both the entity data file and metadata.json are committed
-                    # atomically: each is os.replace'd from a temp file into
-                    # place (never an in-place write). Exactly two replaces, one
-                    # per file; the relative order is not significant.
-                    self.assertEqual(mock_replace.call_count, 2)
-                    replaced = {}
-                    for call in mock_replace.call_args_list:
-                        tmp_src, dest = call.args
-                        self.assertTrue(str(tmp_src).endswith(".tmp"))
-                        replaced[pathlib.Path(dest).name] = str(tmp_src)
-                    self.assertIn("metadata.json", replaced)
-                    self.assertIn(entity_id + ".json", replaced)
-        finally:
-            # Restore path to prevent polluting other tests
-            self.rh.emhass_conf["data_path"] = original_path
-
-        # Verify file write called (once for data, once for metadata)
-        self.assertTrue(mock_f.write.called)
-        self.assertGreaterEqual(mock_f.write.call_count, 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                self.rh.emhass_conf["data_path"] = pathlib.Path(tmp)
+                # FIX: Pass dont_post=True to bypass network failure and force response_ok=True
+                # This ensures the save_entities logic block is actually reached
+                response, data = await self.rh.post_data(
+                    data_df,
+                    idx,
+                    entity_id,
+                    "power",
+                    "W",
+                    "PV",
+                    "power",
+                    save_entities=True,
+                    dont_post=True,
+                )
+                # Both the entity data file and metadata.json are committed whole
+                # (a temp file moved into place); no temp file is left behind.
+                entities = pathlib.Path(tmp) / "entities"
+                names = sorted(p.name for p in entities.iterdir())
+                self.assertEqual(names, sorted(["metadata.json", entity_id + ".json"]))
+                metadata = orjson.loads((entities / "metadata.json").read_bytes())
+                self.assertEqual(metadata[entity_id]["friendly_name"], "PV")
+                self.assertIn("lowest_time_step", metadata)
+                self.assertTrue(orjson.loads((entities / (entity_id + ".json")).read_bytes()))
+            finally:
+                # Restore path to prevent polluting other tests
+                self.rh.emhass_conf["data_path"] = original_path
 
         # Test Error Handling (response_ok = False): the next POST gets a 503. post_data reports
-        # 500 for any transport exception, so a 503 can only come from the mocked response.
-        mocked.post(states_url, status=503)
+        # 500 for any transport exception, so a 503 can only come from the served response.
+        server.post(states_url, status=503)
         # Use dont_post=False to force the POST (get_data_from_file is False, set at start)
         response, _ = await self.rh.post_data(
             data_df, idx, entity_id, "power", "W", "Fail", "power", dont_post=False
@@ -2977,11 +3001,8 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(response.ok)
         self.assertEqual(response.status_code, 503)
-        # The four successful posts and the failing one all reached the mocked endpoint
-        posts = sum(
-            len(calls) for (method, _), calls in mocked.requests.items() if method == "POST"
-        )
-        self.assertEqual(posts, 5)
+        # The four successful posts and the failing one all reached the test server
+        self.assertEqual([r.method for r in server.requests], ["POST"] * 5)
 
     async def test_concurrent_save_entities_metadata_integrity(self):
         """Concurrent publishes that share entities/metadata.json must not
@@ -3285,15 +3306,21 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
 
                     self.assertEqual(
                         set(request.kwargs),
-                        {"headers", "data", "ssl"},
+                        {"headers", "data", "ssl", "allow_redirects", "timeout"},
                     )
+                    # A redirect is not followed (it would carry the state elsewhere)
+                    self.assertIs(request.kwargs["allow_redirects"], False)
+                    # A bounded wait, not aiohttp's 300 s default
+                    self.assertLessEqual(request.kwargs["timeout"].total, 60)
 
-                    # Exact HTTP authentication and content type.
+                    # Exact HTTP authentication and content type, and an uncompressed
+                    # reply asked for
                     self.assertEqual(
                         request.kwargs["headers"],
                         {
                             "Authorization": "Bearer stage3c-test-token",
                             "content-type": "application/json",
+                            "Accept-Encoding": "identity",
                         },
                     )
 
@@ -3306,7 +3333,9 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
                         expected_payloads[number - 1],
                     )
 
-                self.assertEqual(mock_response.read.await_count, 3)
+                # The reply body is not read (only the status counts, so a large one
+                # costs nothing); the connection is closed when the context exits.
+                self.assertEqual(mock_response.read.await_count, 0)
                 self.assertEqual(mock_context.__aenter__.await_count, 3)
                 self.assertEqual(mock_context.__aexit__.await_count, 3)
 
@@ -3323,6 +3352,7 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
             mock_session = MagicMock()
             mock_response = AsyncMock()
             mock_response.ok = True
+            mock_response.status = 200
             mock_session.post.return_value.__aenter__.return_value = mock_response
             mock_get_session.return_value = mock_session
 
@@ -3414,12 +3444,8 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
                 get_data_from_file=False,
             )
 
-        def sent_tokens(mocked):
-            return [
-                call.kwargs["headers"]["Authorization"]
-                for calls in mocked.requests.values()
-                for call in calls
-            ]
+        def sent_tokens(server):
+            return [headers["Authorization"] for headers in server.headers]
 
         days_list = pd.date_range(start="2024-01-01", periods=1, freq="D", tz="UTC")
         var_list = ["sensor.test"]
@@ -3427,38 +3453,39 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
         # Supervisor URL: get_ha_config uses the environment token
         rh_supervisor = make_rh(supervisor_url)
         with self.assertLogs(logger, level="DEBUG") as cm:
-            with aioresponses() as mocked:
-                mocked.get(supervisor_url + "/config", status=200, payload={"time_zone": "UTC"})
+            async with _served_url(supervisor_url) as server, rh_supervisor:
+                server.get(supervisor_url + "/config", status=200, payload={"time_zone": "UTC"})
                 self.assertTrue(await rh_supervisor.get_ha_config())
-                self.assertEqual(sent_tokens(mocked), ["Bearer mock_supervisor_token"])
+                self.assertEqual(sent_tokens(server), ["Bearer mock_supervisor_token"])
         self.assertTrue(any("Using SUPERVISOR_TOKEN" in log for log in cm.output))
         self.assertEqual(rh_supervisor.ha_config, {"time_zone": "UTC"})
 
         # Supervisor URL: _get_data_rest_api uses it too
         with self.assertLogs(logger, level="DEBUG") as cm:
-            with aioresponses() as mocked:
-                mocked.get(
+            async with _served_url(supervisor_url) as server:
+                server.get(
                     re.compile(r"^http://supervisor/core/api/history/period/.*"),
                     status=200,
                     payload=[],
                 )
                 await rh_supervisor._get_data_rest_api(days_list, var_list)
-                self.assertEqual(sent_tokens(mocked), ["Bearer mock_supervisor_token"])
+                self.assertEqual(sent_tokens(server), ["Bearer mock_supervisor_token"])
         self.assertTrue(any("Using SUPERVISOR_TOKEN" in log for log in cm.output))
 
-        # Any other URL never receives the Supervisor token: nothing is sent
+        # Any other URL never receives the Supervisor token: nothing is sent. Both hosts
+        # are served and would answer, so a request that was made would be recorded.
         rh_custom = make_rh("https://myhass.duckdns.org/")
-        with aioresponses() as mocked:
-            mocked.get(re.compile(r".*"), status=200, payload={"time_zone": "UTC"}, repeat=True)
+        async with (
+            _served(http=("supervisor",), https=("myhass.duckdns.org",)) as server,
+            rh_custom,
+        ):
+            server.get(re.compile(r".*"), status=200, payload={"time_zone": "UTC"}, repeat=True)
             self.assertTrue(await rh_custom.get_ha_config())
             self.assertEqual(rh_custom.ha_config, {})
             with self.assertLogs(logger, level="ERROR") as cm:
                 self.assertFalse(await rh_custom._get_data_rest_api(days_list, var_list))
-            self.assertEqual(sent_tokens(mocked), [])
+            self.assertEqual(server.requests, [])
         self.assertTrue(any("No valid authentication token found" in log for log in cm.output))
-
-        await rh_supervisor.close()
-        await rh_custom.close()
 
     @patch.dict(os.environ, {}, clear=True)
     async def test_supervisor_token_fallback_failure(self):
@@ -3514,10 +3541,6 @@ class TestSupervisorUrlForms(unittest.IsolatedAsyncioTestCase):
             logger,
         )
 
-    @staticmethod
-    def _sent(mocked):
-        return [str(url) for (_, url), calls in mocked.requests.items() for _ in calls]
-
     def _cases(self, path):
         """(hass_url, expected URL) for a REST path written without its leading ``api/``."""
         cases = [(url, f"{self.SUPERVISOR_API}/{path}") for url in self.SUPERVISOR_FORMS]
@@ -3536,30 +3559,28 @@ class TestSupervisorUrlForms(unittest.IsolatedAsyncioTestCase):
 
     async def test_get_ha_config(self):
         for url, expected in self._cases("config"):
-            with self.subTest(url=url), aioresponses() as mocked:
-                rh = self._rh(url)
-                self.addAsyncCleanup(rh.close)
-                mocked.get(re.compile(r".*"), status=200, payload={}, repeat=True)
-                self.assertTrue(await rh.get_ha_config())
-                self.assertEqual(self._sent(mocked), [expected])
+            with self.subTest(url=url):
+                async with _served_url(expected) as server, self._rh(url) as rh:
+                    server.get(re.compile(r".*"), status=200, payload={}, repeat=True)
+                    self.assertTrue(await rh.get_ha_config())
+                self.assertEqual(server.requests, [("GET", expected)])
 
     def test_history_url(self):
         day = pd.Timestamp("2026-11-01", tz="UTC")
         for url, expected in self._cases("history/period/2026-11-01T00:00:00Z"):
             with self.subTest(url=url):
                 built = self._rh(url)._build_history_url(day, "sensor.x", "empty", False, False)
-                self.assertEqual(built, expected + "?filter_entity_id=sensor.x")
+                self.assertEqual(built, expected + "?filter_entity_id=sensor.x&no_attributes")
 
     async def test_live_state(self):
         for url, expected in self._cases("states/sensor.x"):
-            with self.subTest(url=url), aioresponses() as mocked:
-                rh = self._rh(url)
-                self.addAsyncCleanup(rh.close)
-                session = await rh._get_session()
-                mocked.get(re.compile(r".*"), status=200, payload={"state": "1"}, repeat=True)
-                live = await rh._fetch_live_state(session, "sensor.x", {})
-                self.assertEqual(live, {"state": "1"})
-                self.assertEqual(self._sent(mocked), [expected])
+            with self.subTest(url=url):
+                async with _served_url(expected) as server, self._rh(url) as rh:
+                    session = await rh._get_session()
+                    server.get(re.compile(r".*"), status=200, payload={"state": "1"}, repeat=True)
+                    live = await rh._fetch_live_state(session, "sensor.x", {})
+                    self.assertEqual(live, {"state": "1"})
+                self.assertEqual(server.requests, [("GET", expected)])
 
     # Core URLs with and without the trailing slash: publishing gets one "/api/states/".
     CORE_STATES = (
@@ -3576,21 +3597,19 @@ class TestSupervisorUrlForms(unittest.IsolatedAsyncioTestCase):
         data = pd.Series([1.0, 2.0], index=pd.date_range("2026-11-01", periods=2, freq="30min"))
         data.name = "x"
         for url, expected in self._publish_cases():
-            with self.subTest(url=url), aioresponses() as mocked:
-                rh = self._rh(url)
-                self.addAsyncCleanup(rh.close)
-                mocked.post(re.compile(r".*"), status=200, repeat=True)
-                await rh.post_data(data, 0, "sensor.x", "power", "W", "X", "power")
-                self.assertEqual(self._sent(mocked), [expected])
+            with self.subTest(url=url):
+                async with _served_url(expected) as server, self._rh(url) as rh:
+                    server.post(re.compile(r".*"), status=200, repeat=True)
+                    await rh.post_data(data, 0, "sensor.x", "power", "W", "X", "power")
+                self.assertEqual(server.requests, [("POST", expected)])
 
     async def test_post_scalar_sensor(self):
         for url, expected in self._publish_cases():
-            with self.subTest(url=url), aioresponses() as mocked:
-                rh = self._rh(url)
-                self.addAsyncCleanup(rh.close)
-                mocked.post(re.compile(r".*"), status=200, repeat=True)
-                self.assertTrue(await rh.post_scalar_sensor("sensor.x", 1, {}))
-                self.assertEqual(self._sent(mocked), [expected])
+            with self.subTest(url=url):
+                async with _served_url(expected) as server, self._rh(url) as rh:
+                    server.post(re.compile(r".*"), status=200, repeat=True)
+                    self.assertTrue(await rh.post_scalar_sensor("sensor.x", 1, {}))
+                self.assertEqual(server.requests, [("POST", expected)])
 
 
 class TestRestHistoryEpochGrid(unittest.IsolatedAsyncioTestCase):
@@ -3704,9 +3723,30 @@ class TestRestHistoryEpochGrid(unittest.IsolatedAsyncioTestCase):
                 expected = utils.set_df_index_freq(pd.concat(days, axis=0))
                 pd.testing.assert_frame_equal(df, expected)
 
-    async def test_the_bucket_across_midnight_is_the_mean_of_all_its_rows(self):
-        """Each day's half of the straddling bucket is weighted by its rows; a sensor with
-        rows on one side only keeps that side's mean."""
+    def test_straddling_frame_bucket_uses_a_single_available_core_sum(self):
+        """A duplicated frame label is merged even if this variable has one sum row."""
+        rh = self._rh("25min")
+        bucket = pd.Timestamp("2025-12-31T23:50:00Z")
+        duplicated_index = pd.DatetimeIndex([bucket, bucket])
+        rh.df_final = pd.DataFrame({self.LOAD: [100.0, 300.0]}, index=duplicated_index)
+
+        weighted_sum = pd.Series([60000.0], index=pd.DatetimeIndex([bucket]))
+        valid_seconds = pd.Series([100.0], index=pd.DatetimeIndex([bucket]))
+        source_buckets = pd.DatetimeIndex([bucket])
+        rh._merge_straddling_buckets(
+            {
+                self.LOAD: [
+                    (weighted_sum, valid_seconds, source_buckets, source_buckets),
+                ]
+            }
+        )
+
+        self.assertTrue(rh.df_final.index.is_unique)
+        self.assertEqual(rh.df_final.loc[bucket, self.LOAD], 600.0)
+
+    async def test_the_bucket_across_midnight_is_weighted_by_held_time(self):
+        """Each day's half of the straddling bucket contributes its valid held time; a
+        sensor with rows on one side only keeps that side's weighted mean."""
         rh = self._rh("7min")
         days = self.DAYS[:2]
         midnight = days[1]
@@ -3737,9 +3777,73 @@ class TestRestHistoryEpochGrid(unittest.IsolatedAsyncioTestCase):
         }
         df = await self._get(rh, payloads, days=days)
         self.assertTrue(df.index.is_unique)
-        # (100 + 200 + 300 + 600) / 4, not day 1's half alone (200) or the halves' mean (400)
-        self.assertEqual(df[self.LOAD].get(straddle), 300.0)
-        self.assertEqual(df[self.PV].get(straddle), 15.0)
+        # Across the seven-minute bucket: 50 W for 30 s, 100 W for 90 s, 200 W
+        # for 90 s, 300 W for 30 s, then 600 W for the three minutes after midnight.
+        self.assertAlmostEqual(df[self.LOAD].get(straddle), 2425.0 / 7.0)
+        # Day 1's held 2 W contributes for four minutes before midnight, then day 2
+        # contributes 10 W for one minute and 20 W for the remaining two.
+        self.assertAlmostEqual(df[self.PV].get(straddle), 58.0 / 7.0)
+
+    async def test_held_state_before_midnight_weights_the_straddling_bucket(self):
+        """The previous day's last value holds through midnight inside a bucket."""
+        days = pd.date_range("2025-12-31", periods=2, freq="D", tz="UTC")
+        midnight = days[1]
+        rh = self._rh("25min")
+        straddle = midnight.floor(rh.freq)
+        self.assertEqual(straddle, pd.Timestamp("2025-12-31T23:50:00Z"))
+
+        payloads = {
+            (days[0].date(), self.LOAD): self._rows(
+                [
+                    (days[0].isoformat(), "0"),
+                    ((midnight - pd.Timedelta(minutes=26)).isoformat(), "3000"),
+                ]
+            ),
+            (days[1].date(), self.LOAD): self._rows(
+                [
+                    (midnight.isoformat(), "3000"),
+                    ((midnight + pd.Timedelta(minutes=5)).isoformat(), "0"),
+                ]
+            ),
+        }
+
+        df = await self._get(rh, payloads, days=days)
+
+        # Exact piecewise-constant reference: 15 minutes at 3000 W, then 10 at 0.
+        bucket_end = straddle + rh.freq
+        segments = [
+            (straddle, midnight + pd.Timedelta(minutes=5), 3000.0),
+            (midnight + pd.Timedelta(minutes=5), bucket_end, 0.0),
+        ]
+        watt_seconds = sum((end - start).total_seconds() * value for start, end, value in segments)
+        expected = watt_seconds / rh.freq.total_seconds()
+        self.assertEqual(expected, 1800.0)
+        self.assertAlmostEqual(df[self.LOAD].loc[straddle], expected)
+
+    async def test_straddling_bucket_without_an_in_bucket_row_stays_empty(self):
+        """A held value does not populate a bucket that has no source row on either day."""
+        days = pd.date_range("2025-12-31", periods=2, freq="D", tz="UTC")
+        midnight = days[1]
+        rh = self._rh("25min")
+        straddle = midnight.floor(rh.freq)
+        payloads = {
+            (days[0].date(), self.LOAD): self._rows(
+                [
+                    (days[0].isoformat(), "0"),
+                    ((midnight - pd.Timedelta(minutes=26)).isoformat(), "3000"),
+                ]
+            ),
+            (days[1].date(), self.LOAD): self._rows(
+                [
+                    ((midnight - pd.Timedelta(minutes=26)).isoformat(), "3000"),
+                    ((midnight + pd.Timedelta(minutes=16)).isoformat(), "0"),
+                ]
+            ),
+        }
+
+        df = await self._get(rh, payloads, days=days)
+
+        self.assertTrue(pd.isna(df[self.LOAD].loc[straddle]))
 
     async def test_staleness_at_the_bucket_across_midnight(self):
         """The later real reading is the bucket's last state and the readings add up; the
@@ -3810,6 +3914,230 @@ class TestRestHistoryEpochGrid(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(straddle - rh.freq, listed)
                 self.assertNotIn(straddle, listed)
 
+    async def test_unavailable_marker_bucket_is_kept_when_weighted_prefix_is_numeric(self):
+        day = pd.Timestamp("2026-02-20", tz="UTC")
+        rh = self._rh("7min")
+        payloads = {
+            (day.date(), self.LOAD): self._rows(
+                [
+                    ("2026-02-20T09:56:00+00:00", "500"),
+                    ("2026-02-20T09:58:00+00:00", "unavailable"),
+                    ("2026-02-20T10:05:00+00:00", "600"),
+                ]
+            )
+        }
+        bucket = pd.Timestamp("2026-02-20 09:57", tz="UTC")
+        with (
+            time_machine.travel(self.NOW, tick=False),
+            patch.object(RetrieveHass, "_fetch_live_state", new=AsyncMock(return_value={})),
+            patch.object(RetrieveHass, "_live_state_is_fresh", return_value=True),
+        ):
+            df = await self._get(
+                rh,
+                payloads,
+                days=pd.date_range(day, periods=1, freq="D"),
+                hold_unchanged_tail=True,
+            )
+
+        self.assertEqual(df.loc[bucket, self.LOAD], 500.0)
+        self.assertIn(bucket, rh.unavailable_buckets[self.LOAD])
+
+    async def test_last_requested_day_uses_margin_rows_in_its_midnight_bucket(self):
+        day = pd.Timestamp("2026-02-20", tz="UTC")
+        payloads = {
+            (day.date(), self.LOAD): self._rows(
+                [
+                    ("2026-02-20T00:00:00+00:00", "50"),
+                    ("2026-02-20T23:58:00+00:00", "100"),
+                    ("2026-02-21T00:01:00+00:00", "700"),
+                ]
+            ),
+            ((day + pd.Timedelta(days=1)).date(), self.LOAD): self._rows(
+                [
+                    ("2026-02-21T00:00:00+00:00", "100"),
+                    ("2026-02-21T00:01:00+00:00", "700"),
+                ]
+            ),
+        }
+        bucket = pd.Timestamp("2026-02-20 23:57", tz="UTC")
+        for requested_days in (1, 2):
+            with self.subTest(requested_days=requested_days):
+                rh = self._rh("7min")
+                with (
+                    time_machine.travel(
+                        datetime.datetime(2026, 2, 21, 0, 20, tzinfo=datetime.UTC), tick=False
+                    ),
+                    patch.object(RetrieveHass, "_fetch_live_state", new=AsyncMock(return_value={})),
+                    patch.object(RetrieveHass, "_live_state_is_fresh", return_value=True),
+                ):
+                    df = await self._get(
+                        rh,
+                        payloads,
+                        days=pd.date_range(day, periods=requested_days, freq="D"),
+                        hold_unchanged_tail=True,
+                    )
+
+                self.assertEqual(df.loc[bucket, self.LOAD], 350.0)
+
+    async def test_first_requested_day_uses_margin_rows_in_its_midnight_bucket(self):
+        day = pd.Timestamp("2026-02-20", tz="UTC")
+        payloads = {
+            (day.date(), self.LOAD): self._rows(
+                [
+                    ("2026-02-19T23:56:00+00:00", "100"),
+                    ("2026-02-20T00:00:00+00:00", "200"),
+                    ("2026-02-20T00:01:00+00:00", "300"),
+                    ("2026-02-20T00:10:00+00:00", "400"),
+                ]
+            )
+        }
+        bucket = pd.Timestamp("2026-02-19 23:55", tz="UTC")
+        rh = self._rh("7min")
+        with (
+            time_machine.travel(
+                datetime.datetime(2026, 2, 21, 0, 20, tzinfo=datetime.UTC), tick=False
+            ),
+            patch.object(RetrieveHass, "_fetch_live_state", new=AsyncMock(return_value={})),
+            patch.object(RetrieveHass, "_live_state_is_fresh", return_value=True),
+        ):
+            df = await self._get(
+                rh,
+                payloads,
+                days=pd.date_range(day, periods=1, freq="D"),
+                hold_unchanged_tail=True,
+            )
+
+        self.assertEqual(df.loc[bucket, self.LOAD], 150.0)
+
+    async def test_first_requested_day_keeps_recent_carried_row_in_left_margin_bucket(self):
+        day = pd.Timestamp("2026-02-20", tz="UTC")
+        payloads = {
+            (day.date(), self.LOAD): self._rows(
+                [
+                    ("2026-02-19T23:56:00+00:00", "100"),
+                    ("2026-02-20T00:01:00+00:00", "300"),
+                    ("2026-02-20T00:10:00+00:00", "400"),
+                ]
+            )
+        }
+        bucket = pd.Timestamp("2026-02-19 23:55", tz="UTC")
+        rh = self._rh("7min")
+        with (
+            time_machine.travel(
+                datetime.datetime(2026, 2, 21, 0, 20, tzinfo=datetime.UTC), tick=False
+            ),
+            patch.object(RetrieveHass, "_fetch_live_state", new=AsyncMock(return_value={})),
+            patch.object(RetrieveHass, "_live_state_is_fresh", return_value=True),
+        ):
+            df = await self._get(
+                rh,
+                payloads,
+                days=pd.date_range(day, periods=1, freq="D"),
+                hold_unchanged_tail=True,
+            )
+
+        self.assertAlmostEqual(df.loc[bucket, self.LOAD], 400.0 / 3.0)
+
+    async def test_recent_carried_state_weights_first_in_day_bucket(self):
+        day = pd.Timestamp("2026-02-20", tz="UTC")
+        rh = self._rh("30min")
+        payloads = {
+            (day.date(), self.LOAD): self._rows(
+                [
+                    ((day - pd.Timedelta(minutes=20)).isoformat(), "100"),
+                    ((day + pd.Timedelta(minutes=10)).isoformat(), "200"),
+                    ((day + pd.Timedelta(hours=1)).isoformat(), "300"),
+                ]
+            )
+        }
+
+        df = await self._get(rh, payloads, days=pd.date_range(day, periods=1, freq="D"))
+
+        self.assertAlmostEqual(df.loc[day, self.LOAD], 5000.0 / 30.0)
+
+    async def test_carried_only_sensor_keeps_other_sensor_day_data(self):
+        day = pd.Timestamp("2026-02-20", tz="UTC")
+        rh = self._rh("30min")
+        payloads = {
+            (day.date(), self.LOAD): self._rows(
+                [((day - pd.Timedelta(minutes=30)).isoformat(), "500")]
+            ),
+            (day.date(), self.PV): self._rows(
+                [(day.isoformat(), "100"), ((day + pd.Timedelta(hours=1)).isoformat(), "200")]
+            ),
+        }
+
+        df = await self._get(
+            rh,
+            payloads,
+            days=pd.date_range(day, periods=1, freq="D"),
+            record_staleness=True,
+        )
+
+        self.assertEqual(df.loc[day, self.LOAD], 500.0)
+        self.assertEqual(df.loc[day, self.PV], 100.0)
+        self.assertEqual(rh.bucket_row_count[self.LOAD].loc[day], 0)
+
+    def test_carried_unavailable_marker_is_normalized_for_core_metadata(self):
+        day = pd.Timestamp("2026-02-20", tz="UTC")
+        unavailable = []
+        staleness = []
+
+        rh, frame = self._process(
+            [("2026-02-19T23:40:00+00:00", "unavailable")],
+            day.date(),
+            True,
+            freq="30min",
+            unavailable=unavailable,
+            staleness=staleness,
+        )
+        expected_unavailable = []
+        expected_staleness = []
+        _, expected_frame = self._process(
+            [(day.isoformat(), "unavailable")],
+            day.date(),
+            True,
+            freq="30min",
+            unavailable=expected_unavailable,
+            staleness=expected_staleness,
+        )
+
+        self.assertTrue(np.isnan(frame.loc[day, self.LOAD]))
+        self.assertIn(day, unavailable[0])
+        self.assertIn(day, staleness[0][2])
+        self.assertEqual(staleness[0][1].loc[day], 0)
+        pd.testing.assert_frame_equal(frame, expected_frame)
+        pd.testing.assert_index_equal(unavailable[0], expected_unavailable[0])
+        pd.testing.assert_series_equal(staleness[0][0], expected_staleness[0][0])
+        pd.testing.assert_series_equal(staleness[0][1], expected_staleness[0][1])
+        pd.testing.assert_index_equal(staleness[0][2], expected_staleness[0][2])
+
+    async def test_retained_margin_bucket_keeps_original_carried_marker(self):
+        day = pd.Timestamp("2026-02-20", tz="UTC")
+        bucket = pd.Timestamp("2026-02-19 23:30", tz="UTC")
+        rh = self._rh("30min")
+        payloads = {
+            (day.date(), self.LOAD): self._rows(
+                [
+                    ("2026-02-19T23:31:00+00:00", "100"),
+                    ("2026-02-19T23:40:00+00:00", "unavailable"),
+                    ("2026-02-20T00:10:00+00:00", "200"),
+                    ("2026-02-20T01:00:00+00:00", "300"),
+                ]
+            )
+        }
+
+        df = await self._get(
+            rh,
+            payloads,
+            days=pd.date_range(day, periods=1, freq="D"),
+            record_staleness=True,
+        )
+
+        self.assertEqual(df.loc[bucket, self.LOAD], 100.0)
+        self.assertIn(bucket, rh.marker_buckets[self.LOAD])
+        self.assertEqual(rh.bucket_row_count[self.LOAD].loc[bucket], 1)
+
     def _process(self, rows, day, is_last_day, freq="7min", **kwargs):
         rh = self._rh(freq)
         with time_machine.travel(self.NOW, tick=False):
@@ -3822,6 +4150,52 @@ class TestRestHistoryEpochGrid(unittest.IsolatedAsyncioTestCase):
                 **kwargs,
             )
         return rh, frame
+
+    async def test_rest_change_only_rows_are_weighted_by_the_time_each_state_held(self):
+        day = pd.Timestamp("2026-02-19", tz="UTC")
+        rows = [(day + pd.Timedelta(seconds=second), "3000") for second in range(0, 600, 5)]
+        rows.extend(
+            [
+                (day + pd.Timedelta(minutes=10), "0"),
+                (day + pd.Timedelta(hours=1), "500"),
+            ]
+        )
+        rh = self._rh("30min")
+        frame = await self._get(
+            rh,
+            {(day.date(), self.LOAD): self._rows((at.isoformat(), value) for at, value in rows)},
+            days=pd.date_range(day, periods=1, freq="D"),
+        )
+
+        bucket = day
+        self.assertEqual(frame.index.freq, rh.freq)
+        # 3000 W held for ten minutes and 0 W held for the remaining twenty.
+        self.assertEqual(frame.loc[bucket, self.LOAD], 1000.0)
+        # The row at 01:00 makes the intervening bucket visible, but a carried state
+        # does not turn an otherwise empty bucket into a reading.
+        self.assertTrue(np.isnan(frame.loc[bucket + pd.Timedelta(minutes=30), self.LOAD]))
+
+    def test_markers_end_weighting_and_empty_buckets_stay_nan(self):
+        day = pd.Timestamp("2026-02-19", tz="UTC")
+        rows = [
+            (day, "100"),
+            (day + pd.Timedelta(minutes=10), "200"),
+            (day + pd.Timedelta(minutes=20), "unknown"),
+            (day + pd.Timedelta(minutes=25), "400"),
+            (day + pd.Timedelta(hours=1), "unavailable"),
+            (day + pd.Timedelta(hours=2, minutes=10), "700"),
+        ]
+        _, frame = self._process(
+            [(at.isoformat(), value) for at, value in rows], day.date(), False, freq="30min"
+        )
+
+        self.assertEqual(frame.loc[day, self.LOAD], 200.0)
+        self.assertTrue(np.isnan(frame.loc[day + pd.Timedelta(minutes=30), self.LOAD]))
+        self.assertTrue(np.isnan(frame.loc[day + pd.Timedelta(hours=1), self.LOAD]))
+        self.assertTrue(np.isnan(frame.loc[day + pd.Timedelta(hours=1, minutes=30), self.LOAD]))
+        # unavailable ends the last known numeric state; the late row alone weights
+        # its occupied bucket.
+        self.assertEqual(frame.loc[day + pd.Timedelta(hours=2), self.LOAD], 700.0)
 
     def test_tail_hold_when_the_first_bucket_starts_before_midnight(self):
         """The last day's only row is the state HA carries in at midnight, which sits in
@@ -3897,12 +4271,11 @@ class TestSslNoVerify(unittest.IsolatedAsyncioTestCase):
 
     async def test_requests_are_sent_with_it(self):
         rh = await self.build(True)
-        self.addAsyncCleanup(rh.close)
-        with aioresponses() as mocked:
-            mocked.get("https://ha.invalid:8123/api/config", payload={"time_zone": "UTC"})
-            await rh.get_ha_config()
-            (call,) = mocked.requests.values()
-        self.assertIs(call[0].kwargs.get("ssl"), False)
+        # The client rejects this certificate unless verification is off
+        async with _served(https=("ha.invalid",), trusted=False) as server, rh:
+            server.get("https://ha.invalid:8123/api/config", payload={"time_zone": "UTC"})
+            self.assertTrue(await rh.get_ha_config())
+        self.assertEqual(rh.ha_config, {"time_zone": "UTC"})
 
 
 class _SilentServer:
