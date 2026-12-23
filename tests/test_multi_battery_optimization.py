@@ -897,13 +897,8 @@ class TestBatteryEfficiencyPhysicalInvariants(unittest.TestCase):
 
     ``P_batt`` is the battery terminal power in W (positive = discharge). A
     discharge of P draws ``P / eff_dis`` from the cell and a charge of P stores
-    ``P * eff_chg``. The discharge limit is enforced battery-side, so the
-    terminal discharge ceiling is ``eff_dis * max_dis``. The plain charge limit
-    currently acts at the terminal (``max_chg``); the other charge limits (the
-    binary-gated, availability and SOC-derating ceilings) use battery-side
-    ``1 / eff_chg`` scaling, and at full availability the terminal bound
-    dominates the first, so terminal charge power is asserted against
-    ``max_chg``. The scenario is a clean arbitrage (cheap, flat, expensive)
+    ``P * eff_chg``. Every charge and discharge limit acts on that
+    terminal power; the efficiencies only move the state of charge. The scenario is a clean arbitrage (cheap, flat, expensive)
     that exercises charging and discharging, so an idle battery or a wrong
     efficiency scaling fails. Assertions are physical relations and feasible
     ranges, never an exact schedule.

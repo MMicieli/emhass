@@ -157,15 +157,19 @@ class TestDirectionConstraints(unittest.TestCase):
         opt = build_optimization(plant_overrides=PLANT)
         solve(opt, soc_final=0.49)
         flag, discharge, charge = (opt.vars[k][0] for k in ("E", "p_sto_pos", "p_sto_neg"))
-        ids = {flag.id, charge.id}
-        rows = [c for c in opt.prob.constraints if ids <= {v.id for v in c.variables()}]
-        self.assertTrue(rows)
+        rows = []
+        for power in (discharge, charge):
+            ids = {flag.id, power.id}
+            found = [c for c in opt.prob.constraints if ids <= {v.id for v in c.variables()}]
+            self.assertTrue(found)
+            rows += found
         flag.save_value(np.full(N, 0.5))  # .value rejects a fraction on a boolean
-        discharge.value = np.zeros(N)
-        charge.value = np.full(N, -0.5 * P_CHG)
-        self.assertTrue(all(np.max(c.violation()) < 1e-6 for c in rows))
-        charge.value = np.full(N, -0.55 * P_CHG)
-        self.assertTrue(any(np.max(c.violation()) > 1.0 for c in rows))
+        for d_share, c_share, allowed in ((0.5, 0.5, True), (0.55, 0.5, False), (0.5, 0.55, False)):
+            with self.subTest(discharge=d_share, charge=c_share):
+                discharge.value = np.full(N, d_share * P_DIS)
+                charge.value = np.full(N, -c_share * P_CHG)
+                worst = max(np.max(c.violation()) for c in rows)
+                self.assertEqual(bool(worst < 1e-6), allowed, worst)
 
 
 class TestDischargeEnergyBudget(unittest.TestCase):

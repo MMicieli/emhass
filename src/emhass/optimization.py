@@ -1158,7 +1158,7 @@ class Optimization:
         ``param_batt_discharge_ceiling[k]`` are horizon vectors in W, with the
         same terminal convention as battery_charge/discharge_power_max: the
         power ``P_batt`` carries (AC side for an AC-coupled battery, DC bus for
-        a hybrid), before the battery's own efficiency.
+        a hybrid). Battery efficiency does not reduce it.
         ``param_batt_discharge_energy_max[k]`` caps the energy battery k may
         deliver over the horizon (Wh, battery side), e.g. a V2G warranty or
         cycle budget.
@@ -4050,7 +4050,6 @@ class Optimization:
             for j, k in enumerate(support_batteries)
         ]
         for k, charge_offset, state_offset, table in tracked_charges:
-            eff = float(batt_conf["eff_chg"][k])
             cap = float(batt_conf["cap"][k])
             max_charge = float(batt_conf["charge_power_max"][k])
             table_start = next_indicator
