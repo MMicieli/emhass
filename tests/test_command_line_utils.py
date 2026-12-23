@@ -4668,8 +4668,8 @@ class TestOptimizationCacheIntegration(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(key_k, runs[0][2])
         # none -> floor -> none -> floor: built like a fresh problem each time, and
         # the same plan
-        self.assertEqual(fresh[0][3][0], False)
-        self.assertEqual(fresh[1][3][0], True)
+        self.assertFalse(fresh[0][3][0])
+        self.assertTrue(fresh[1][3][0])
         for (res, _, _, shape), (res_fresh, _, _, shape_fresh) in zip(runs, fresh * 2, strict=True):
             self.assertEqual(shape, shape_fresh)
             np.testing.assert_allclose(res["P_batt"], res_fresh["P_batt"], atol=1e-6)

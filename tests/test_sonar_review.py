@@ -160,7 +160,8 @@ def test_branches_of_the_repository_are_left_to_the_trusted_codecov_job():
     api = FakeGitHub()
     api.pull["head"]["repo"]["full_name"] = REPO
     assert resolve(api) is None
-    assert api.statuses == [] and api.comments == []
+    assert api.statuses == []
+    assert api.comments == []
     assert resolve(api, "comment") is None
     assert "CodeCov" in api.comments[0]["body"]
 
@@ -196,7 +197,8 @@ def test_maintainers_may_request_an_analysis(association):
 def test_only_the_exact_command_counts(body):
     api = FakeGitHub()
     assert resolve(api, "comment", body=body) is None
-    assert api.statuses == [] and api.comments == []
+    assert api.statuses == []
+    assert api.comments == []
 
 
 def test_marking_a_draft_ready_reuses_the_verdict_for_the_same_coverage():
@@ -516,7 +518,8 @@ def test_contributor_sonar_settings_are_replaced(tmp_path):
         ROOT, tmp_path, pr="7", head=HEAD, head_ref="feature", coverage="<coverage/>"
     )
     settings = (tmp_path / "sonar-project.properties").read_text(encoding="utf-8")
-    assert "evil" not in settings and "javaExePath" not in settings
+    assert "evil" not in settings
+    assert "javaExePath" not in settings
     for line in ("key=7", "branch=feature", "base=master"):
         assert f"sonar.pullrequest.{line}" in settings
     assert f"sonar.scm.revision={HEAD}" in settings
@@ -580,11 +583,13 @@ def test_nothing_untrusted_is_interpolated_or_executed(workflow):
                 assert len(step["uses"].split("@")[1]) == 40
             if step.get("uses", "").startswith("actions/checkout@"):
                 assert step["with"]["persist-credentials"] is False
-                assert "ref" not in step["with"] and "repository" not in step["with"]
+                assert "ref" not in step["with"]
+                assert "repository" not in step["with"]
     args = workflow["jobs"]["scan"]["steps"][2]["with"]["args"]
     assert "-Dsonar.host.url=https://sonarcloud.io" in args
     assert "-Dsonar.sca.enabled=false" in args
-    assert "github.event" not in args and "needs." not in args
+    assert "github.event" not in args
+    assert "needs." not in args
 
 
 def test_shared_actions_use_the_same_pins_as_the_coverage_workflow(workflow):
@@ -606,7 +611,8 @@ def test_events_cancellation_and_the_secretless_ready_trigger(workflow):
     assert ready["name"] in workflow["on"]["workflow_run"]["workflows"]
     assert ready["on"] == {"pull_request": {"branches": ["master"], "types": ["ready_for_review"]}}
     assert ready["permissions"] == {}
-    assert "secrets." not in str(ready) and "uses" not in str(ready["jobs"])
+    assert "secrets." not in str(ready)
+    assert "uses" not in str(ready["jobs"])
     assert "if" not in ready["jobs"]["ready"], "a skipped job reads as a failed check"
 
 
@@ -649,7 +655,8 @@ def test_the_status_history_and_the_reply_are_read_past_the_first_page():
     api.comments.append(marked | {"id": 250})  # on the third page
     assert review.history(api, REPO, HEAD, 7)[0][0] == "running"
     review.say(api, REPO, 7, "again")
-    assert len(api.comments) == 251 and "again" in api.comments[250]["body"]
+    assert len(api.comments) == 251
+    assert "again" in api.comments[250]["body"]
 
 
 def test_a_reply_that_may_be_out_of_reach_is_not_duplicated(monkeypatch):
@@ -675,7 +682,8 @@ def test_a_deleted_forks_pull_request_is_refused_before_any_coverage_lookup_or_q
     review.post(api, REPO, HEAD, 7, "waiting", "https://example.test/run/1")  # an earlier queue
     assert resolve(api, "comment") is None
     assert api.states[-1] == ("error", "unavailable")
-    assert "fork" in api.comments[0]["body"] and "deleted" in api.comments[0]["body"]
+    assert "fork" in api.comments[0]["body"]
+    assert "deleted" in api.comments[0]["body"]
     assert resolve(api, "comment", run_id=201) is None
     assert api.states.count(("error", "unavailable")) == 1  # a repeat adds no status
     assert review.find_pull(api, REPO, api.run(head_repository=None)) is None
@@ -689,7 +697,8 @@ def test_the_workflow_runs_only_the_exact_trusted_commands(workflow):
         "python3 -I pr-sources/.github/scripts/sonar_review.py prepare",
         "python3 -I .github/scripts/sonar_review.py resolve; curl evil.test",
     ):
-        assert unintended.startswith("python3 -I ") and unintended not in TRUSTED_COMMANDS
+        assert unintended.startswith("python3 -I ")
+        assert unintended not in TRUSTED_COMMANDS
 
 
 @pytest.mark.parametrize(
@@ -719,14 +728,16 @@ def test_a_conflict_replaces_a_queued_status_and_corrects_only_an_existing_reply
     api.pull["mergeable"] = False
     assert resolve(api, run_id=201) is None  # automatic: corrects the reply, adds none
     assert api.states == [("pending", "waiting"), ("error", "unavailable")]
-    assert len(api.comments) == 1 and "conflicts" in api.comments[0]["body"]
+    assert len(api.comments) == 1
+    assert "conflicts" in api.comments[0]["body"]
     assert resolve(api, "comment", run_id=202) is None
     assert api.states.count(("error", "unavailable")) == 1  # a repeat adds no status
     quiet = FakeGitHub(coverage="in_progress")
     resolve(quiet, "comment")
     quiet.comments.clear()
     quiet.pull["mergeable"] = False
-    assert resolve(quiet, run_id=203) is None and quiet.comments == []  # no unsolicited comment
+    assert resolve(quiet, run_id=203) is None
+    assert quiet.comments == []  # no unsolicited comment
     assert quiet.states[-1] == ("error", "unavailable")
 
 
@@ -767,7 +778,8 @@ def test_coverage_that_never_arrives_corrects_a_queued_reply_without_a_new_comme
     api.artifacts = []
     assert resolve(api, run_id=300) is None
     assert api.states[-1] == ("error", "unavailable")
-    assert len(api.comments) == 1 and "Unavailable" in api.comments[0]["body"]
+    assert len(api.comments) == 1
+    assert "Unavailable" in api.comments[0]["body"]
     api.comments.clear()
     resolve(api, run_id=301)  # an automatic event never starts a conversation
     assert api.comments == []
@@ -854,7 +866,8 @@ def test_gh_arguments_never_reach_a_shell_or_become_options(monkeypatch):
     hostile = "--input=/etc/passwd; $(id) @file\n"
     review.gh("repos/o/r/issues/1/comments", fields={"body": hostile})
     command = seen["command"]
-    assert isinstance(command, list) and not seen["kwargs"].get("shell")
+    assert isinstance(command, list)
+    assert not seen["kwargs"].get("shell")
     assert command[:3] == ["gh", "api", "repos/o/r/issues/1/comments"]
     assert command[3:] == ["-f", f"body={hostile}"]
 

@@ -56,11 +56,7 @@ def test_a_foreign_file_in_the_shared_temp_folder_does_not_block_the_lock(shared
     tmp, _ = shared_tmp
     slot = _slots()[name]
     _foreign_file(tmp / slot().name)  # the name it always had, in the shared folder
-    try:
-        f = open(slot(), "a+")
-    except OSError as exc:
-        pytest.fail(f"the {name} lock cannot be opened: {exc}")
-    with f:
+    with open(slot(), "a+") as f:
         assert utils.try_lock_file(f)
         utils.unlock_file(f)
 

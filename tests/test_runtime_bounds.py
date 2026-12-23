@@ -503,16 +503,18 @@ def test_pv_bias_payload_is_bounded():
         ({"p10": [1.0] * 105121}, "p10 must have at most 105120 entries"),
         ({"curtailed": [0] * 105121}, "curtailed must have at most 105120 entries"),
     ):
+        body = _pv_body(**extra)
         started = time.perf_counter()
         with pytest.raises(utils.RuntimeParamError) as caught:
-            asyncio.run(command_line.pv_bias_calibration(_pv_body(**extra), logger))
+            asyncio.run(command_line.pv_bias_calibration(body, logger))
         assert str(caught.value) == text
         assert time.perf_counter() - started < 5
     result = asyncio.run(command_line.pv_bias_calibration(_pv_body(curtailment_margin=1), logger))
     assert isinstance(result, dict)
     # 48 is accepted; on 10 rows it then drops every row, which the calibration says
+    body = _pv_body(curtailment_margin=48)
     with pytest.raises(ValueError, match="no usable observations left") as caught:
-        asyncio.run(command_line.pv_bias_calibration(_pv_body(curtailment_margin=48), logger))
+        asyncio.run(command_line.pv_bias_calibration(body, logger))
     assert not isinstance(caught.value, utils.RuntimeParamError)
 
 
@@ -1144,8 +1146,10 @@ def test_only_the_loads_a_request_gives_count_against_its_bound(caplog):
     _, _, optim_conf, _ = _treat({"number_of_deferrable_loads": 2}, "dayahead-optim", saved)
     assert optim_conf["number_of_deferrable_loads"] == 152
     # A topology the request sends counts in full
+    runtime = {"heat_topology": _topology(101)}
+    saved = _params_json()
     with pytest.raises(utils.RuntimeParamError) as caught:
-        _treat({"heat_topology": _topology(101)}, "dayahead-optim", _params_json())
+        _treat(runtime, "dayahead-optim", saved)
     assert str(caught.value) == "The request gives more than 100 deferrable loads in all"
 
 
@@ -1158,8 +1162,10 @@ def test_a_saved_load_count_over_the_saved_ceiling_is_refused():
         ids = patch.object(
             utils, "_default_load_publish_ids", wraps=utils._default_load_publish_ids
         )
-        with ids as built, pytest.raises(utils.RuntimeParamError) as caught:
-            _treat({}, "dayahead-optim", _params_json(number_of_deferrable_loads=loads))
+        saved = _params_json(number_of_deferrable_loads=loads)
+        with ids as built:
+            with pytest.raises(utils.RuntimeParamError) as caught:
+                _treat({}, "dayahead-optim", saved)
         assert str(caught.value) == text
         built_for[loads] = built.call_count
     assert built_for[1600] == built_for[401] <= 400
@@ -1338,12 +1344,9 @@ def test_a_request_over_the_load_step_budget_is_refused():
         _treat(runtime)
     assert str(caught.value) == text
     # A horizon over the saved loads
+    saved = _params_json(number_of_deferrable_loads=20)
     with pytest.raises(utils.RuntimeParamError) as caught:
-        _treat(
-            {"prediction_horizon": 5760},
-            "naive-mpc-optim",
-            _params_json(number_of_deferrable_loads=20),
-        )
+        _treat({"prediction_horizon": 5760}, "naive-mpc-optim", saved)
     assert str(caught.value) == text
     # Within the budget: 69 loads x 1440 steps
     _treat(
@@ -2686,8 +2689,9 @@ def test_a_request_no_larger_than_the_saved_budget_is_judged_as_saved(caplog):
 def test_a_request_topology_sizes_the_budget():
     saved = _params_json(number_of_deferrable_loads=69, optimization_time_step=1)  # 99360
     _treat({}, "dayahead-optim", saved)
+    runtime = {"heat_topology": _topology(2)}
     with pytest.raises(utils.RuntimeParamError) as caught:
-        _treat({"heat_topology": _topology(2)}, "dayahead-optim", saved)
+        _treat(runtime, "dayahead-optim", saved)
     assert str(caught.value) == LOAD_STEPS_TEXT
 
 
@@ -2719,8 +2723,9 @@ def test_the_write_back_reaches_the_calibrations_and_the_steps_kind():
     assert payload["lookback_hours"] == 48
     assert type(payload["lookback_hours"]) is int
     # 48 as text is used as 48: on 10 rows it drops every row, as 48 does
+    body = _pv_body(curtailment_margin="48.0")
     with pytest.raises(ValueError, match="no usable observations left"):
-        asyncio.run(command_line.pv_bias_calibration(_pv_body(curtailment_margin="48.0"), logger))
+        asyncio.run(command_line.pv_bias_calibration(body, logger))
     _, _, optim_conf, _ = _treat({"def_minimum_on_time": ["3", 2.0]})
     assert optim_conf["def_minimum_on_time"] == [3, 2]
     assert [type(v) for v in optim_conf["def_minimum_on_time"]] == [int, int]
@@ -2966,8 +2971,9 @@ def test_a_request_topology_is_measured_against_the_saved_topology_loads():
     # saved, not 20 x 5760, whether or not the request sends its own topology
     saved = _params_json(**_replaced_loads(20, 0, delta_forecast_daily=4))
     _treat({"heat_topology": _topology(17, extend=False)}, "dayahead-optim", saved)  # 97920
+    runtime = {"heat_topology": _topology(18, extend=False)}
     with pytest.raises(utils.RuntimeParamError) as caught:
-        _treat({"heat_topology": _topology(18, extend=False)}, "dayahead-optim", saved)
+        _treat(runtime, "dayahead-optim", saved)
     assert str(caught.value) == LOAD_STEPS_TEXT
 
 
@@ -3094,11 +3100,12 @@ def test_shortened_step_runtime_contract():
         with pytest.raises(utils.RuntimeParamError):
             _treat({**payload, "continual_publish": True}, "naive-mpc-optim")
         # The saved setting counts even when the request switches it off.
+        saved = _params_json(continual_publish=True)
         with pytest.raises(utils.RuntimeParamError):
             _treat(
                 {**payload, "continual_publish": False},
                 "naive-mpc-optim",
-                params_json=_params_json(continual_publish=True),
+                params_json=saved,
             )
 
 
@@ -3195,9 +3202,9 @@ def test_shortened_step_runtime_solve(tmp_path, effective):
         idd["opt"].perform_naive_mpc_optim = solve  # solves within the deadline again
         with (
             patch.object(pd.DataFrame, "to_csv", slow_to_csv),
-            pytest.raises(utils.RuntimeParamError, match="passed before optimization"),
         ):
-            asyncio.run(command_line.naive_mpc_optim(idd, logger, save_data_to_file=False))
+            with pytest.raises(utils.RuntimeParamError, match="passed before optimization"):
+                asyncio.run(command_line.naive_mpc_optim(idd, logger, save_data_to_file=False))
         assert results.read_bytes() == previous
         assert not list(data.glob(".*.tmp"))
 
@@ -3230,14 +3237,14 @@ def test_shortened_plan_expiring_during_replace_retries_keeps_previous_results(t
             patch("emhass.atomic_file.sys", SimpleNamespace(platform="win32")),
             patch("emhass.atomic_file.os.replace", busy_then_free),
             patch("emhass.atomic_file.time.sleep", sleep),
-            pytest.raises(utils.RuntimeParamError, match="passed before optimization"),
         ):
-            command_line._write_results(
-                {"emhass_conf": {"data_path": tmp_path}, "params": {}},
-                frame,
-                results.name,
-                effective.isoformat(),
-            )
+            with pytest.raises(utils.RuntimeParamError, match="passed before optimization"):
+                command_line._write_results(
+                    {"emhass_conf": {"data_path": tmp_path}, "params": {}},
+                    frame,
+                    results.name,
+                    effective.isoformat(),
+                )
     assert results.read_text() == "previous plan"
     assert not list(tmp_path.glob(".*.tmp"))
 
@@ -3274,14 +3281,14 @@ def test_shortened_plan_expiring_during_private_folder_replace_retries(tmp_path)
             patch.object(state_files, "writes_without_following", return_value=True),
             patch.object(state_files, "os", windows_os),
             patch.object(state_files.time, "sleep", sleep),
-            pytest.raises(utils.RuntimeParamError, match="passed before optimization"),
         ):
-            command_line._write_results(
-                {"emhass_conf": {"data_path": tmp_path}, "params": {}},
-                frame,
-                results.name,
-                effective.isoformat(),
-            )
+            with pytest.raises(utils.RuntimeParamError, match="passed before optimization"):
+                command_line._write_results(
+                    {"emhass_conf": {"data_path": tmp_path}, "params": {}},
+                    frame,
+                    results.name,
+                    effective.isoformat(),
+                )
     assert len(attempts) == 1  # refused at the second attempt, before replacing
     assert results.read_text() == "previous plan"
     assert not list(tmp_path.glob(".*.tmp"))
@@ -3317,13 +3324,13 @@ def test_shortened_plan_expiring_during_outside_private_temp_write_keeps_previou
                 state_files, "_private_folders", state_files._as_written_and_resolved(private)
             ),
             patch.object(state_files.os, "write", slow_write),
-            pytest.raises(utils.RuntimeParamError, match="passed before optimization"),
         ):
-            command_line._write_results(
-                {"emhass_conf": {"data_path": share}, "params": {}},
-                frame,
-                results.name,
-                effective.isoformat(),
-            )
+            with pytest.raises(utils.RuntimeParamError, match="passed before optimization"):
+                command_line._write_results(
+                    {"emhass_conf": {"data_path": share}, "params": {}},
+                    frame,
+                    results.name,
+                    effective.isoformat(),
+                )
     assert results.read_text() == "previous plan"
     assert not list(share.glob(".*.tmp"))
