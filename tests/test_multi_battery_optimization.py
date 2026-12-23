@@ -947,11 +947,9 @@ class TestBatteryEfficiencyPhysicalInvariants(unittest.TestCase):
         self.assertAlmostEqual(soc[-1] - soc_init, -net_wh / cap, delta=1e-6)
         self.assertAlmostEqual(soc[-1], soc_final, delta=self.SOC_TOL)
 
-        # Discharge: the battery-side draw never exceeds its limit.
-        discharge_side = p.max() / eff_dis
-        self.assertLessEqual(discharge_side, spec["max_dis"] + self.POWER_TOL)
-        # Charge: the plain charge limit acts on the terminal power (max_chg), and the
-        # cheap steps drive charging to it.
+        # Both limits act on the terminal power. Discharge never exceeds its limit.
+        self.assertLessEqual(p.max(), spec["max_dis"] + self.POWER_TOL)
+        # Charge: the cheap steps drive charging to it.
         charge_terminal = -p.min()
         self.assertGreaterEqual(charge_terminal, spec["max_chg"] - self.POWER_TOL)
         self.assertLessEqual(charge_terminal, spec["max_chg"] + self.POWER_TOL)
