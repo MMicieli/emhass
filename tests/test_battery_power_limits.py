@@ -131,6 +131,43 @@ class TestSolvedPowerLimits(unittest.TestCase):
         self.assertAlmostEqual(res["P_batt"].max(), 1200.0, places=3)
 
 
+class TestDayAhead(unittest.TestCase):
+    def test_reported_case_reaches_both_ratings(self):
+        """#1496: 24 kWh, 2400 W each way, 90 % each way, day-ahead."""
+        opt = build_optimization(
+            plant_overrides={
+                "battery_nominal_energy_capacity": 24000,
+                "battery_charge_power_max": 2400,
+                "battery_discharge_power_max": 2400,
+                "battery_charge_efficiency": 0.9,
+                "battery_discharge_efficiency": 0.9,
+            }
+        )
+        data, p_pv, p_load = inputs()
+        res = opt.perform_dayahead_forecast_optim(data, p_pv, p_load, soc_init=0.6, soc_final=0.6)
+        self.assertEqual(opt.optim_status, "Optimal")
+        self.assertAlmostEqual(res["P_batt"].max(), 2400.0, places=3)
+        self.assertAlmostEqual(res["P_batt"].min(), -2400.0, places=3)
+
+
+class TestDirectionConstraints(unittest.TestCase):
+    def test_charge_and_discharge_shares_cannot_exceed_one_rating(self):
+        """With the direction flag between 0 and 1, as inside the solver's
+        relaxation, the two power bounds still add up to one rating."""
+        opt = build_optimization(plant_overrides=PLANT)
+        solve(opt, soc_final=0.49)
+        flag, discharge, charge = (opt.vars[k][0] for k in ("E", "p_sto_pos", "p_sto_neg"))
+        ids = {flag.id, charge.id}
+        rows = [c for c in opt.prob.constraints if ids <= {v.id for v in c.variables()}]
+        self.assertTrue(rows)
+        flag.save_value(np.full(N, 0.5))  # .value rejects a fraction on a boolean
+        discharge.value = np.zeros(N)
+        charge.value = np.full(N, -0.5 * P_CHG)
+        self.assertTrue(all(np.max(c.violation()) < 1e-6 for c in rows))
+        charge.value = np.full(N, -0.55 * P_CHG)
+        self.assertTrue(any(np.max(c.violation()) > 1.0 for c in rows))
+
+
 class TestDischargeEnergyBudget(unittest.TestCase):
     """The budget is stored (battery-side) energy: P / efficiency_discharge."""
 
