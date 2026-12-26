@@ -1077,8 +1077,10 @@ def test_require_usable_inverter_config_logs_and_raises_every_problem(caplog):
 
 @pytest.mark.parametrize("bad", ["2.0000000000000001", "1.5", "1e-999", "1__0"])
 def test_a_count_text_that_is_not_whole_is_not_rounded_to_a_count(bad):
-    with pytest.raises(_error_class(), match="number_of_inverters must be a positive integer"):
-        _get_func("validate_num_inverters")({"number_of_inverters": bad})
+    error = _error_class()
+    validate = _get_func("validate_num_inverters")
+    with pytest.raises(error, match="number_of_inverters must be a positive integer"):
+        validate({"number_of_inverters": bad})
 
 
 @pytest.mark.parametrize(("raw", "expected"), [("2.0", 2), ("1e1", 10), (" 4 ", 4)])
