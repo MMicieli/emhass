@@ -429,7 +429,7 @@ def test_a_foreign_temporary_name_is_never_written_through(tmp_path):
     fixed = types.SimpleNamespace(hex="0" * 32)
     path = tmp_path / "metadata.json"
     (tmp_path / f".metadata.json.{os.getpid()}.{fixed.hex}.tmp").symlink_to(guarded)
-    with patch.object(state_files.uuid, "uuid4", lambda: fixed):
+    with patch.object(state_files.uuid, "uuid4", autospec=True, return_value=fixed):
         with pytest.raises(OSError):
             state_files.replace_whole_sync(path, b"{}", state_files.SHARED_MODE)
     assert guarded.read_text() == "keep"
@@ -524,13 +524,13 @@ def test_the_coordinators_records_never_follow_a_foreign_temporary_name(tmp_path
     path = tmp_path / backend.REMOTE_COMMITS_FILE
     (tmp_path / (path.name + ".tmp")).symlink_to(guarded)
     opt = types.SimpleNamespace(emhass_conf={"data_path": tmp_path}, logger=logger)
-    with patch.object(backend, "_remote_commits_path", lambda o: path):
+    with patch.object(backend, "_remote_commits_path", autospec=True, return_value=path):
         backend._write_remote_commits(opt, {"first": {"plan": 1}})
     assert json.loads(path.read_text()) == {"first": {"plan": 1}}
     assert guarded.read_text() == "keep"
     path.with_name(path.name + ".lock").unlink()
     path.with_name(path.name + ".lock").symlink_to(guarded)
-    with patch.object(backend, "_remote_commits_path", lambda o: path):
+    with patch.object(backend, "_remote_commits_path", autospec=True, return_value=path):
         backend._write_remote_commits(opt, {"second": {"plan": 2}})  # refused, logged
     assert guarded.read_text() == "keep"
     assert "second" not in json.loads(path.read_text())

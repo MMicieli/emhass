@@ -58,11 +58,7 @@ class GuardBase(AuthSupportBase):
         if browser_guard is not None:
             browser_guard._options.clear()
             browser_guard._refusals.update(count=0, since=None)
-
-    async def asyncTearDown(self):
-        if browser_guard is not None:
-            browser_guard._options.clear()
-        await super().asyncTearDown()
+            self.addCleanup(browser_guard._options.clear)
 
     def auth_off(self):
         os.environ[api_auth.DISABLE_ENV] = "true"
@@ -1454,8 +1450,7 @@ class TestWebSocketHandshakes(unittest.IsolatedAsyncioTestCase):
     same name check, and its handshake's Origin is always checked."""
 
     async def asyncSetUp(self):
-        self.env = mock.patch.dict(os.environ, {api_auth.DISABLE_ENV: "true"})
-        self.env.start()
+        self.enterContext(mock.patch.dict(os.environ, {api_auth.DISABLE_ENV: "true"}))
         for name in (ALLOWED_HOSTS, FRAME_ANCESTORS, api_auth.INGRESS_PORT_ENV, "SUPERVISOR_TOKEN"):
             os.environ.pop(name, None)
         self.app = Quart("ws_guard_test")
@@ -1471,9 +1466,6 @@ class TestWebSocketHandshakes(unittest.IsolatedAsyncioTestCase):
         async def ws_exempt():
             await websocket.accept()
             await websocket.send("exempt")
-
-    async def asyncTearDown(self):
-        self.env.stop()
 
     async def handshake(self, headers, path="/ws", port=5000, peer="192.0.2.10"):
         client = self.app.test_client()
@@ -1519,8 +1511,7 @@ class TestVaryIsMerged(unittest.IsolatedAsyncioTestCase):
     """Vary: Host is added to the names a response already varies on, from every Vary line."""
 
     async def asyncSetUp(self):
-        self.env = mock.patch.dict(os.environ, {FRAME_ANCESTORS: "same-host"})
-        self.env.start()
+        self.enterContext(mock.patch.dict(os.environ, {FRAME_ANCESTORS: "same-host"}))
         for name in (ALLOWED_HOSTS, api_auth.DISABLE_ENV):
             os.environ.pop(name, None)
         browser_guard._options.clear()
@@ -1540,9 +1531,6 @@ class TestVaryIsMerged(unittest.IsolatedAsyncioTestCase):
             )[case]:
                 response.headers.add("Vary", line)
             return response
-
-    async def asyncTearDown(self):
-        self.env.stop()
 
     async def vary(self, case):
         client = self.app.test_client()

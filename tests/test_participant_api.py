@@ -715,11 +715,10 @@ def test_a_hybrid_inverter_is_not_served(data_path):
     params = _params(ec, **{**GARAGE, "set_use_battery": True})
     params["optim_conf"]["set_nodischarge_to_grid"] = False  # declined on its own
     params["plant_conf"].update(inverter_is_hybrid=True, inverter_ac_output_max=3000)
+    window = PlanWindow(30, 48, _now().isoformat())
     with pytest.raises(WindowRefused, match="its AC limits"):
         asyncio.run(
-            participant_api.build_session(
-                ec, params, PlanWindow(30, 48, _now().isoformat()), logger, get_data_from_file=True
-            )
+            participant_api.build_session(ec, params, window, logger, get_data_from_file=True)
         )
 
 
@@ -1843,11 +1842,11 @@ def test_a_caller_without_the_token_is_refused_before_its_body(data_path):
 )
 def test_a_session_refuses_a_horizon_it_cannot_plan(data_path, window, problem):
     ec = _conf(data_path)
+    params = _params(ec, **GARAGE)
+    plan_window = PlanWindow(**window)
     with pytest.raises(WindowRefused, match=problem):
         asyncio.run(
-            participant_api.build_session(
-                ec, _params(ec, **GARAGE), PlanWindow(**window), logger, get_data_from_file=True
-            )
+            participant_api.build_session(ec, params, plan_window, logger, get_data_from_file=True)
         )
 
 
@@ -2401,8 +2400,9 @@ def test_emhass_checks_a_horizon_against_its_own_current_slot(data_path):
     with travel.travel(pd.Timestamp("2026-11-21T10:07:00Z").to_pydatetime(), tick=False):
         now = _now()
         check(PlanWindow(30, 48, now.isoformat()))
+        previous_slot = PlanWindow(30, 48, (now - pd.Timedelta(minutes=30)).isoformat())
         with pytest.raises(WindowRefused, match="agree on the slot"):
-            check(PlanWindow(30, 48, (now - pd.Timedelta(minutes=30)).isoformat()))
+            check(previous_slot)
 
 
 @pytest.mark.parametrize(
@@ -2575,8 +2575,9 @@ def test_another_major_version_is_never_misread():
     with pytest.raises(RemoteError, match="version"):
         _scripted(describe={"version": 2, "kinds": ["price_response"], "max_power_kw": 1.0})
     answer = {"version": 2, "plan_kw": [1.0, 0.0], "private_cost": 0.0, "trajectory": [0, 0, 0]}
+    remote = _scripted(answer=answer)
     with pytest.raises(RemoteUnavailable):
-        _scripted(answer=answer).baseline()
+        remote.baseline()
     record = {"version": 2, "commit_id": "q", "state": "accepted", "accepted": True}
     ok, why = _scripted(commit_body=record).commit({"query_id": "q"}, np.zeros(2))
     assert ok is None
@@ -4982,7 +4983,7 @@ def test_a_stepped_plan_whose_last_slots_were_not_published_is_held_at_what_was(
         return "partial", "Home Assistant refused it"
 
     # its commit published slot 0 (accepted); slot 1, the last, never publishes
-    with mock.patch.object(pa, "_step", lambda p: pd.Timedelta(seconds=step_s)):
+    with mock.patch.object(pa, "_step", autospec=True, return_value=pd.Timedelta(seconds=step_s)):
         stepper.follow(
             "c", stamp, ec, params, res, logger, publish=refuses, published_at=res.index[0]
         )
@@ -6397,7 +6398,7 @@ def test_a_resume_under_way_is_pending():
     stepper = participant_api.PlanStepper()
     stepper.resumed = b"key"
     conf = {"data_path": "x"}
-    with mock.patch.object(participant_api, "plan_stepper", lambda c: stepper):
+    with mock.patch.object(participant_api, "plan_stepper", autospec=True, return_value=stepper):
         assert not participant_api.resume_pending(conf)
         with stepper.resume_lock:
             assert participant_api.resume_pending(conf)
@@ -7775,9 +7776,11 @@ def test_a_naive_horizon_start_is_utc_for_the_participant(data_path):
     with travel.travel(pd.Timestamp("2026-11-21T10:07:00Z").to_pydatetime(), tick=False):
         utc = _now()
         check(PlanWindow(30, 48, utc.tz_convert("UTC").tz_localize(None).isoformat()))
+        # the same wall-clock time read as Paris: an hour off
+        paris = utc.tz_convert("Europe/Paris").tz_localize(None)
+        off_by_an_hour = PlanWindow(30, 48, paris.isoformat())
         with pytest.raises(WindowRefused):
-            # the same wall-clock time read as Paris: an hour off
-            check(PlanWindow(30, 48, utc.tz_convert("Europe/Paris").tz_localize(None).isoformat()))
+            check(off_by_an_hour)
 
 
 def test_a_resume_takes_the_stamp_and_origin_from_one_read(data_path, monkeypatch):

@@ -97,10 +97,10 @@ def test_a_study_case_that_plans_nothing_is_not_compared(monkeypatch):
     monkeypatch.setattr(bench, "dayahead_forecast_optim", action)
     answer = {"idd": False, "res": None}
     cost, _, start = asyncio.run(bench.study_case({}, "dayahead-optim", {}, "cvxpy", 0.0))
-    assert cost != cost
+    assert math.isnan(cost)
     assert start is None
     answer = {"idd": {"rh": Session(), "opt": None}, "res": False}
     cost, _, start = asyncio.run(bench.study_case({}, "dayahead-optim", {}, "cvxpy", 0.0))
-    assert cost != cost
+    assert math.isnan(cost)
     assert start is None
     assert closed == [True]

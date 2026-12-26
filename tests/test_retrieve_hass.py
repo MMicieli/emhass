@@ -3490,10 +3490,6 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
     @patch.dict(os.environ, {}, clear=True)
     async def test_supervisor_token_fallback_failure(self):
         """Test that an error is logged and returns False when no token is available."""
-        # Ensure SUPERVISOR_TOKEN is completely missing from environment
-        if "SUPERVISOR_TOKEN" in os.environ:
-            del os.environ["SUPERVISOR_TOKEN"]
-
         rh_no_token = RetrieveHass(
             self.retrieve_hass_conf["hass_url"],
             "empty",  # Trigger the token == "empty" fallback

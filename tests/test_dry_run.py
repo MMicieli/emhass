@@ -2095,7 +2095,7 @@ def test_several_inverters_never_reach_the_coordinator():
     )
     with patch(
         "emhass.coordinator.backend.optimize",
-        lambda *a, **k: pytest.fail("the coordinator was asked"),
+        side_effect=lambda *a, **k: pytest.fail("the coordinator was asked"),
     ):
         res, reason = optimization._coordinated_plan(opt)
     assert res is None
