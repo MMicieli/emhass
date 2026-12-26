@@ -57,6 +57,7 @@ class GuardBase(AuthSupportBase):
             os.environ.pop(name, None)
         if browser_guard is not None:
             browser_guard._options.clear()
+            self.addCleanup(browser_guard._refusals.update, dict(browser_guard._refusals))
             browser_guard._refusals.update(count=0, since=None)
             self.addCleanup(browser_guard._options.clear)
 

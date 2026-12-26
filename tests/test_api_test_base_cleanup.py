@@ -19,11 +19,12 @@ def _state():
         api_auth.FAILED_LOGIN_DELAY_S,
         dict(api_auth._state),
         dict(browser_guard._options),
+        dict(browser_guard._refusals),
     )
 
 
 class TestBasesRestoreState(unittest.TestCase):
-    def assert_restored(self, base):
+    def assert_restored(self, base, has_folder=True):
         for stage in ("passes", "test fails", "set-up fails"):
             api_auth.reset()
             # the outer patches keep a leak in one stage from hiding one in the next
@@ -31,6 +32,7 @@ class TestBasesRestoreState(unittest.TestCase):
                 self.subTest(base=base.__name__, stage=stage),
                 patch.dict(os.environ),
                 patch.dict(browser_guard._options, clear=True),
+                patch.dict(browser_guard._refusals),
             ):
                 folders = []
 
@@ -38,12 +40,13 @@ class TestBasesRestoreState(unittest.TestCase):
                     async def asyncSetUp(self, stage=stage, folders=folders):
                         await super().asyncSetUp()
                         os.environ[MARKER] = "1"
-                        # what a base with a data folder or a guard has to undo too
-                        if hasattr(self, "dir"):
+                        # a base with a data folder also has a token to undo
+                        if has_folder:
                             folders.append(self.dir)
                             api_auth._state.update(loaded=True, token=MARKER)
                         if isinstance(self, test_browser_guard.GuardBase):
                             browser_guard._options[MARKER] = "1"
+                            browser_guard._refusals.update(count=1, since=1.0)
                         if stage == "set-up fails":
                             raise RuntimeError(stage)
 
@@ -58,6 +61,7 @@ class TestBasesRestoreState(unittest.TestCase):
                 self.assertEqual(len(result.failures), int(stage == "test fails"), result.failures)
                 self.assertEqual(len(result.errors), int(stage == "set-up fails"), result.errors)
                 self.assertEqual(_state(), before)
+                self.assertEqual(len(folders), int(has_folder))
                 for folder in folders:
                     self.assertFalse(folder.exists(), folder)
 
@@ -71,5 +75,5 @@ class TestBasesRestoreState(unittest.TestCase):
         self.assert_restored(test_api_auth.AuthTestBase)
 
     def test_web_socket_and_vary_bases(self):
-        self.assert_restored(test_browser_guard.TestWebSocketHandshakes)
-        self.assert_restored(test_browser_guard.TestVaryIsMerged)
+        self.assert_restored(test_browser_guard.TestWebSocketHandshakes, has_folder=False)
+        self.assert_restored(test_browser_guard.TestVaryIsMerged, has_folder=False)
