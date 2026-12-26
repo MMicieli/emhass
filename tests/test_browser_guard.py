@@ -1452,6 +1452,8 @@ class TestWebSocketHandshakes(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         self.enterContext(mock.patch.dict(os.environ, {api_auth.DISABLE_ENV: "true"}))
+        # the refused handshakes are counted in module state
+        self.enterContext(mock.patch.dict(browser_guard._refusals))
         for name in (ALLOWED_HOSTS, FRAME_ANCESTORS, api_auth.INGRESS_PORT_ENV, "SUPERVISOR_TOKEN"):
             os.environ.pop(name, None)
         self.app = Quart("ws_guard_test")

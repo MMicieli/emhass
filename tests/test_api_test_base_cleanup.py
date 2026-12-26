@@ -41,11 +41,17 @@ class TestBasesRestoreState(unittest.TestCase):
                         await super().asyncSetUp()
                         os.environ[MARKER] = "1"
                         # a base with a data folder also has a token to undo
-                        if has_folder:
+                        if hasattr(self, "dir"):
                             folders.append(self.dir)
+                        if has_folder:
                             api_auth._state.update(loaded=True, token=MARKER)
                         if isinstance(self, test_browser_guard.GuardBase):
                             browser_guard._options[MARKER] = "1"
+                        guarded = (
+                            test_browser_guard.GuardBase,
+                            test_browser_guard.TestWebSocketHandshakes,
+                        )
+                        if isinstance(self, guarded):
                             browser_guard._refusals.update(count=1, since=1.0)
                         if stage == "set-up fails":
                             raise RuntimeError(stage)
