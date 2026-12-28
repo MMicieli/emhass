@@ -1,0 +1,68 @@
+{
+  "environment": {
+    "python": "3.12.16",
+    "implementation": "CPython",
+    "machine": "x86_64",
+    "pickle_default_protocol": 4,
+    "numpy": "2.0.2",
+    "pandas": "2.3.3",
+    "scipy": "1.15.3",
+    "scikit-learn": "1.6.1",
+    "skforecast": "0.28.0",
+    "cvxpy": "1.10.0",
+    "highspy": "1.16.1",
+    "orjson": "3.13.0"
+  },
+  "results": [
+    {
+      "check": "save: LinearRegression fitted, persisted and predicted",
+      "result": "PASS",
+      "detail": "48 predictions, 88850 bytes"
+    },
+    {
+      "check": "save: ElasticNet fitted, persisted and predicted",
+      "result": "PASS",
+      "detail": "48 predictions, 88509 bytes"
+    },
+    {
+      "check": "save: KNeighborsRegressor fitted, persisted and predicted",
+      "result": "PASS",
+      "detail": "48 predictions, 239342 bytes"
+    },
+    {
+      "check": "save: RandomForestRegressor fitted, persisted and predicted",
+      "result": "PASS",
+      "detail": "48 predictions, 3148815 bytes"
+    },
+    {
+      "check": "save: GradientBoostingRegressor fitted, persisted and predicted",
+      "result": "PASS",
+      "detail": "48 predictions, 216736 bytes"
+    },
+    {
+      "check": "save: MLPRegressor fitted, persisted and predicted",
+      "result": "PASS",
+      "detail": "48 predictions, 278952 bytes"
+    },
+    {
+      "check": "save: regressor model fitted, persisted and predicted",
+      "result": "PASS",
+      "detail": "[4.522228637631667]"
+    },
+    {
+      "check": "save: shipped data pickles load",
+      "result": "PASS",
+      "detail": "{\"long_train_data.pkl\": {\"sha256\": \"94a484f646608ab157cb50a4742d3f2e75fa6d8ac731eed121c52b377d190ec0\", \"frames\": [{\"shape\": [17524, 3], \"columns\": [\"sensor.powe"
+    },
+    {
+      "check": "save: dayahead-optim produced a plan",
+      "result": "PASS",
+      "detail": "48 rows, status ['Optimal'], first 0.19s, median 0.10s"
+    },
+    {
+      "check": "save: naive-mpc-optim produced a plan",
+      "result": "PASS",
+      "detail": "24 rows, status ['Optimal'], first 0.24s, median 0.11s"
+    }
+  ]
+}

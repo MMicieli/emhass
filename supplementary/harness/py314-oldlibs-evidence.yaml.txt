@@ -1,0 +1,253 @@
+# Preflight evidence for the Python 3.14 Docker runtime (#1220), part 2. Fork-only, never merged or sent upstream.
+# 1. Models saved by the PREVIOUS EMHASS release (v0.20.0 code, libraries as of its release date) and with the
+#    oldest supported libraries are restored by the CURRENT code and libraries under Python 3.12 (what a rebuilt
+#    3.12 image does today) and Python 3.14 (the candidate). A difference between the two is a 3.14 effect;
+#    the 3.12 outcome is the existing dependency-upgrade behaviour.
+# 2. The packages actually installed inside the baseline (3.12) and candidate (3.14) Docker images are compared.
+name: "Python 3.14 older-library and image-inventory evidence (preflight)"
+
+on:
+  push:
+    branches: ["preflight/evidence-1220-oldlibs-*"]
+
+env:
+  # Head of the staged candidate (fork PR #141): its only change is .python-version 3.12 -> 3.14.
+  CANDIDATE_SHA: a69fdea03844ed04666289c18780955d8c87c1b2
+  # EMHASS v0.20.0 (published 2026-12-06), read from the public repository, never modified.
+  PREV_RELEASE_SHA: 02717ec4685ab1c30067c44b8ee7de73dc6c7e75
+  # The interpreters the images contain (read from the earlier docker-size run).
+  PY_BASE: "3.12.16"
+  PY_CAND: "3.14.10"
+
+jobs:
+  lock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { variant: current, workdir: ".", flags: "", constraints: "" }
+          # The previous release's own code and dependency ranges, resolved as of its release day.
+          - { variant: prev, workdir: old, flags: "--exclude-newer 2026-12-06T23:59:59Z", constraints: "" }
+          # The real floors of the current code: skforecast 0.28.0 itself needs pandas>=2.3 and scikit-learn>=1.6.
+          # (--resolution lowest-direct is not used: it also lowers unpinned dependencies, e.g. jinja2 2.0.)
+          - { variant: floor, workdir: ".", flags: "", constraints: '"numpy==2.0.*", "pandas==2.3.*", "scipy==1.15.*", "scikit-learn==1.6.*", "skforecast==0.28.0"' }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Previous release source (read-only)
+        if: matrix.workdir == 'old'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: davidusb-geek/emhass
+          ref: ${{ env.PREV_RELEASE_SHA }}
+          path: old
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Resolve
+        working-directory: ${{ matrix.workdir }}
+        run: |
+          if [ -n '${{ matrix.constraints }}' ]; then
+            # workspace only, never committed: constrain the libraries to their floors
+            sed -i 's|^\[tool.uv\]$|[tool.uv]\nconstraint-dependencies = [${{ matrix.constraints }}]|' pyproject.toml
+            sed -n '/^\[tool.uv\]/,/^$/p' pyproject.toml
+          fi
+          uv lock ${{ matrix.flags }}
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp uv.lock "$GITHUB_WORKSPACE/out/uv.lock"
+          python3 - <<'PY' | tee "$GITHUB_WORKSPACE/out/key-versions.txt"
+          import re, pathlib
+          t = pathlib.Path("uv.lock").read_text()
+          for n in ("numpy", "pandas", "scipy", "scikit-learn", "skforecast", "cvxpy", "highspy", "quart"):
+              vs = sorted(set(re.findall(rf'\[\[package\]\]\nname = "{n}"\nversion = "([^"]+)"', t)))
+              print(f"{n}: {', '.join(vs)}")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: uvlock-${{ matrix.variant }}
+          path: out/
+          retention-days: 30
+
+  save-old:
+    needs: lock
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { variant: prev, workdir: old }
+          - { variant: floor, workdir: "." }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Previous release source (read-only)
+        if: matrix.workdir == 'old'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: davidusb-geek/emhass
+          ref: ${{ env.PREV_RELEASE_SHA }}
+          path: old
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: uvlock-${{ matrix.variant }}
+          path: lockdir
+      - name: Save models with the OLD code and libraries on Python 3.12
+        working-directory: ${{ matrix.workdir }}
+        env:
+          XVER_MODELS_ONLY: ${{ matrix.workdir == 'old' && '1' || '0' }}
+        run: |
+          cp "$GITHUB_WORKSPACE/lockdir/uv.lock" uv.lock
+          mkdir -p .github/evidence
+          [ "${{ matrix.workdir }}" = old ] && cp "$GITHUB_WORKSPACE/.github/evidence/py_crossversion.py" .github/evidence/
+          uv python install "$PY_BASE"
+          uv sync --frozen --python "$PY_BASE" --extra test
+          uv pip freeze --python .venv/bin/python | grep -iE '^(emhass|numpy|pandas|scipy|scikit-learn|skforecast|quart)==' | tee old-libs.txt
+          .venv/bin/python .github/evidence/py_crossversion.py save --out out/save-${{ matrix.variant }}
+          cp old-libs.txt out/
+          if [ "${{ matrix.workdir }}" = old ]; then cp -r out "$GITHUB_WORKSPACE/out"; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: save-old-${{ matrix.variant }}
+          path: out/
+          retention-days: 30
+
+  classify:
+    needs: save-old
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # target: oldpy312 = the old code and libraries' own environment (control); curpy312 = current code and
+          # libraries on 3.12 (what a rebuilt 3.12 image does today); curpy314 = the same on 3.14 (the candidate)
+          - { variant: prev, target: oldpy312, lock: prev, py: "3.12.16", workdir: old }
+          - { variant: prev, target: curpy312, lock: current, py: "3.12.16", workdir: "." }
+          - { variant: prev, target: curpy314, lock: current, py: "3.14.10", workdir: "." }
+          - { variant: floor, target: oldpy312, lock: floor, py: "3.12.16", workdir: "." }
+          - { variant: floor, target: curpy312, lock: current, py: "3.12.16", workdir: "." }
+          - { variant: floor, target: curpy314, lock: current, py: "3.14.10", workdir: "." }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Previous release source (read-only)
+        if: matrix.workdir == 'old'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: davidusb-geek/emhass
+          ref: ${{ env.PREV_RELEASE_SHA }}
+          path: old
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: uvlock-${{ matrix.lock }}
+          path: lockdir
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: save-old-${{ matrix.variant }}
+          path: saved
+      - name: Restore the old models and classify the outcome
+        working-directory: ${{ matrix.workdir }}
+        run: |
+          cp "$GITHUB_WORKSPACE/lockdir/uv.lock" uv.lock
+          mkdir -p .github/evidence
+          [ "${{ matrix.workdir }}" = old ] && cp "$GITHUB_WORKSPACE/.github/evidence/py_crossversion.py" .github/evidence/
+          uv python install "${{ matrix.py }}"
+          uv sync --frozen --python "${{ matrix.py }}" --extra test
+          uv pip freeze --python .venv/bin/python | grep -iE '^(emhass|numpy|pandas|scipy|scikit-learn|skforecast|quart)==' | tee libs.txt
+          OUT="$GITHUB_WORKSPACE/out/classify-${{ matrix.variant }}-${{ matrix.target }}"
+          mkdir -p "$OUT"
+          cp libs.txt "$OUT/"
+          .venv/bin/python .github/evidence/py_crossversion.py classify \
+            --models "$GITHUB_WORKSPACE/saved/save-${{ matrix.variant }}/models" \
+            --reference "$GITHUB_WORKSPACE/saved/save-${{ matrix.variant }}/reference_predictions.json" \
+            --out "$OUT" 2>&1 | grep -vE ' - (DEBUG|INFO) - ' | tail -40
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: classify-${{ matrix.variant }}-${{ matrix.target }}
+          path: out/
+          retention-days: 30
+
+  verdict:
+    needs: classify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: classify-*
+          path: runs
+      - name: Existing dependency-upgrade behaviour versus a Python 3.14 effect
+        run: |
+          mkdir -p out
+          python3 - <<'PY'
+          import glob, json, os, sys
+          by = {}
+          for f in glob.glob("runs/**/outcomes.json", recursive=True):
+              tag = next(p for p in f.split(os.sep) if p.startswith("classify-"))
+              _, variant, target = tag.split("-")
+              by[(variant, target)] = json.load(open(f))
+          lines, verdicts, invalid = [], {}, False
+          for variant in ("prev", "floor"):
+              ctl, base, cand = (by.get((variant, t)) for t in ("oldpy312", "curpy312", "curpy314"))
+              if not (ctl and base and cand):
+                  lines.append(f"## {variant}: MISSING runs {[t for t in ('oldpy312','curpy312','curpy314') if not by.get((variant, t))]}")
+                  invalid = True
+                  continue
+              libs = lambda d: {k: d["environment"][k] for k in ("numpy", "pandas", "scipy", "scikit-learn", "skforecast")}
+              lines += [f"## {variant}",
+                        f"- old code and libs (saved and restored on 3.12, the control): `{libs(ctl)}`",
+                        f"- current libs on 3.12: `{libs(base)}`",
+                        f"- current libs on 3.14: `{libs(cand)}`", "",
+                        "| model | control (old) | current, 3.12 (today) | current, 3.14 (candidate) | verdict |",
+                        "|---|---|---|---|---|"]
+              for name in ctl["outcomes"]:
+                  c, b, k = ctl["outcomes"][name], base["outcomes"][name], cand["outcomes"][name]
+                  fmt = lambda o: o["outcome"] + (f" ({o['max_abs_diff']:.2g})" if "max_abs_diff" in o else "") + \
+                                  (f" [{','.join(o['warnings'])}]" if o.get("warnings") else "")
+                  if c["outcome"] != "LOADED_MATCH":
+                      invalid = True
+                  same = b["outcome"] == k["outcome"]
+                  pdiff = None
+                  if name in base["predictions"] and name in cand["predictions"]:
+                      pb, pk = base["predictions"][name], cand["predictions"][name]
+                      pdiff = max(abs(x - y) for x, y in zip(pb, pk)) if len(pb) == len(pk) else float("inf")
+                      same = same and pdiff <= 1e-6
+                  verdict = "no 3.14-specific difference" if same else "3.14-SPECIFIC DIFFERENCE"
+                  if pdiff is not None:
+                      verdict += f" (3.12 vs 3.14 prediction diff {pdiff:.2g})"
+                  verdicts[f"{variant}/{name}"] = {"control": c, "today_3.12": b, "candidate_3.14": k, "verdict": verdict}
+                  lines.append(f"| {name} | {fmt(c)} | {fmt(b)} | {fmt(k)} | {verdict} |")
+              lines.append("")
+          open("out/verdicts.json", "w").write(json.dumps(verdicts, indent=2))
+          open("out/verdicts.md", "w").write("\n".join(lines))
+          print("\n".join(lines))
+          open(os.environ["GITHUB_STEP_SUMMARY"], "a").write("\n".join(lines) + "\n")
+          if invalid:
+              print("EXPERIMENT INVALID: a control did not load its own models, or a run is missing")
+              sys.exit(1)
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: verdict
+          path: out/
+          retention-days: 30
+
+  docker-inventory:
+    # Disabled on this push: it already succeeded (AMD64 and ARM64) in run 52245031223 of an earlier commit on
+    # this branch family, whose artifacts hold the result. Not repeated.
+    if: ${{ false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - run: echo "see run 52245031223"

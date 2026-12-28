@@ -1,0 +1,101 @@
+{
+  "environment": {
+    "python": "3.12.16",
+    "implementation": "CPython",
+    "machine": "x86_64",
+    "pickle_default_protocol": 4,
+    "numpy": "2.5.5",
+    "pandas": "3.1.2",
+    "scipy": "1.18.1",
+    "scikit-learn": "1.10.0",
+    "skforecast": "0.28.0",
+    "cvxpy": "1.10.0",
+    "highspy": "1.16.1",
+    "orjson": "3.13.0"
+  },
+  "saved_by": {
+    "python": "3.12.16",
+    "implementation": "CPython",
+    "machine": "x86_64",
+    "pickle_default_protocol": 4,
+    "numpy": "2.5.5",
+    "pandas": "3.1.2",
+    "scipy": "1.18.1",
+    "scikit-learn": "1.9.1",
+    "skforecast": "0.19.1",
+    "cvxpy": "1.9.4",
+    "highspy": "1.16.1",
+    "orjson": "3.13.0"
+  },
+  "outcomes": {
+    "LinearRegression": {
+      "outcome": "REFUSED_SAFELY",
+      "errors": [
+        "xver_LinearRegression_mlf.pkl was saved with another version of skforecast and cannot be loaded (No module named 'skforecast.preprocessing.preprocessing'). Run forecast-model-fit to fit it again"
+      ],
+      "warnings": [
+        "InconsistentVersionWarning",
+        "Pandas4Warning"
+      ]
+    },
+    "ElasticNet": {
+      "outcome": "REFUSED_SAFELY",
+      "errors": [
+        "xver_ElasticNet_mlf.pkl was saved with another version of skforecast and cannot be loaded (No module named 'skforecast.preprocessing.preprocessing'). Run forecast-model-fit to fit it again"
+      ],
+      "warnings": [
+        "InconsistentVersionWarning",
+        "Pandas4Warning"
+      ]
+    },
+    "KNeighborsRegressor": {
+      "outcome": "REFUSED_SAFELY",
+      "errors": [
+        "xver_KNeighborsRegressor_mlf.pkl was saved with another version of skforecast and cannot be loaded (No module named 'skforecast.preprocessing.preprocessing'). Run forecast-model-fit to fit it again"
+      ],
+      "warnings": [
+        "InconsistentVersionWarning",
+        "Pandas4Warning"
+      ]
+    },
+    "RandomForestRegressor": {
+      "outcome": "CRASHED",
+      "detail": "TypeError: __cinit__() takes exactly 4 positional arguments (3 given)",
+      "warnings": [
+        "InconsistentVersionWarning",
+        "Pandas4Warning"
+      ]
+    },
+    "GradientBoostingRegressor": {
+      "outcome": "CRASHED",
+      "detail": "TypeError: __cinit__() takes exactly 4 positional arguments (3 given)",
+      "warnings": [
+        "InconsistentVersionWarning",
+        "Pandas4Warning"
+      ]
+    },
+    "MLPRegressor": {
+      "outcome": "REFUSED_SAFELY",
+      "errors": [
+        "xver_MLPRegressor_mlf.pkl was saved with another version of skforecast and cannot be loaded (No module named 'skforecast.preprocessing.preprocessing'). Run forecast-model-fit to fit it again"
+      ],
+      "warnings": [
+        "InconsistentVersionWarning",
+        "Pandas4Warning"
+      ]
+    },
+    "regressor": {
+      "outcome": "LOADED_MATCH",
+      "max_abs_diff": 0.0,
+      "max_rel_diff": 0.0,
+      "warnings": [
+        "InconsistentVersionWarning"
+      ]
+    }
+  },
+  "predictions": {
+    "regressor": [
+      4.522228637631667
+    ]
+  }
+}

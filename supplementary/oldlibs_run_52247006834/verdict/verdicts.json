@@ -1,0 +1,390 @@
+{
+  "prev/LinearRegression": {
+    "control": {
+      "outcome": "LOADED_MATCH",
+      "max_abs_diff": 1.1368683772161603e-13,
+      "max_rel_diff": 1.614525367307758e-16,
+      "warnings": [
+        "Pandas4Warning"
+      ]
+    },
+    "today_3.12": {
+      "outcome": "REFUSED_SAFELY",
+      "errors": [
+        "xver_LinearRegression_mlf.pkl was saved with another version of skforecast and cannot be loaded (No module named 'skforecast.preprocessing.preprocessing'). Run forecast-model-fit to fit it again"
+      ],
+      "warnings": [
+        "InconsistentVersionWarning",
+        "Pandas4Warning"
+      ]
+    },
+    "candidate_3.14": {
+      "outcome": "REFUSED_SAFELY",
+      "errors": [
+        "xver_LinearRegression_mlf.pkl was saved with another version of skforecast and cannot be loaded (No module named 'skforecast.preprocessing.preprocessing'). Run forecast-model-fit to fit it again"
+      ],
+      "warnings": [
+        "InconsistentVersionWarning",
+        "Pandas4Warning"
+      ]
+    },
+    "verdict": "no 3.14-specific difference"
+  },
+  "prev/ElasticNet": {
+    "control": {
+      "outcome": "LOADED_MATCH",
+      "max_abs_diff": 2.2737367544323206e-13,
+      "max_rel_diff": 3.226413608061838e-16,
+      "warnings": [
+        "Pandas4Warning"
+      ]
+    },
+    "today_3.12": {
+      "outcome": "REFUSED_SAFELY",
+      "errors": [
+        "xver_ElasticNet_mlf.pkl was saved with another version of skforecast and cannot be loaded (No module named 'skforecast.preprocessing.preprocessing'). Run forecast-model-fit to fit it again"
+      ],
+      "warnings": [
+        "InconsistentVersionWarning",
+        "Pandas4Warning"
+      ]
+    },
+    "candidate_3.14": {
+      "outcome": "REFUSED_SAFELY",
+      "errors": [
+        "xver_ElasticNet_mlf.pkl was saved with another version of skforecast and cannot be loaded (No module named 'skforecast.preprocessing.preprocessing'). Run forecast-model-fit to fit it again"
+      ],
+      "warnings": [
+        "InconsistentVersionWarning",
+        "Pandas4Warning"
+      ]
+    },
+    "verdict": "no 3.14-specific difference"
+  },
+  "prev/KNeighborsRegressor": {
+    "control": {
+      "outcome": "LOADED_MATCH",
+      "max_abs_diff": 0.0,
+      "max_rel_diff": 0.0,
+      "warnings": [
+        "Pandas4Warning"
+      ]
+    },
+    "today_3.12": {
+      "outcome": "REFUSED_SAFELY",
+      "errors": [
+        "xver_KNeighborsRegressor_mlf.pkl was saved with another version of skforecast and cannot be loaded (No module named 'skforecast.preprocessing.preprocessing'). Run forecast-model-fit to fit it again"
+      ],
+      "warnings": [
+        "InconsistentVersionWarning",
+        "Pandas4Warning"
+      ]
+    },
+    "candidate_3.14": {
+      "outcome": "REFUSED_SAFELY",
+      "errors": [
+        "xver_KNeighborsRegressor_mlf.pkl was saved with another version of skforecast and cannot be loaded (No module named 'skforecast.preprocessing.preprocessing'). Run forecast-model-fit to fit it again"
+      ],
+      "warnings": [
+        "InconsistentVersionWarning",
+        "Pandas4Warning"
+      ]
+    },
+    "verdict": "no 3.14-specific difference"
+  },
+  "prev/RandomForestRegressor": {
+    "control": {
+      "outcome": "LOADED_MATCH",
+      "max_abs_diff": 0.0,
+      "max_rel_diff": 0.0,
+      "warnings": [
+        "Pandas4Warning"
+      ]
+    },
+    "today_3.12": {
+      "outcome": "CRASHED",
+      "detail": "TypeError: __cinit__() takes exactly 4 positional arguments (3 given)",
+      "warnings": [
+        "InconsistentVersionWarning",
+        "Pandas4Warning"
+      ]
+    },
+    "candidate_3.14": {
+      "outcome": "CRASHED",
+      "detail": "TypeError: __cinit__() takes exactly 4 positional arguments (3 given)",
+      "warnings": [
+        "InconsistentVersionWarning",
+        "Pandas4Warning"
+      ]
+    },
+    "verdict": "no 3.14-specific difference"
+  },
+  "prev/GradientBoostingRegressor": {
+    "control": {
+      "outcome": "LOADED_MATCH",
+      "max_abs_diff": 0.0,
+      "max_rel_diff": 0.0,
+      "warnings": [
+        "Pandas4Warning"
+      ]
+    },
+    "today_3.12": {
+      "outcome": "CRASHED",
+      "detail": "TypeError: __cinit__() takes exactly 4 positional arguments (3 given)",
+      "warnings": [
+        "InconsistentVersionWarning",
+        "Pandas4Warning"
+      ]
+    },
+    "candidate_3.14": {
+      "outcome": "CRASHED",
+      "detail": "TypeError: __cinit__() takes exactly 4 positional arguments (3 given)",
+      "warnings": [
+        "InconsistentVersionWarning",
+        "Pandas4Warning"
+      ]
+    },
+    "verdict": "no 3.14-specific difference"
+  },
+  "prev/MLPRegressor": {
+    "control": {
+      "outcome": "LOADED_MATCH",
+      "max_abs_diff": 4.547473508864641e-13,
+      "max_rel_diff": 6.364787606922776e-16,
+      "warnings": [
+        "Pandas4Warning"
+      ]
+    },
+    "today_3.12": {
+      "outcome": "REFUSED_SAFELY",
+      "errors": [
+        "xver_MLPRegressor_mlf.pkl was saved with another version of skforecast and cannot be loaded (No module named 'skforecast.preprocessing.preprocessing'). Run forecast-model-fit to fit it again"
+      ],
+      "warnings": [
+        "InconsistentVersionWarning",
+        "Pandas4Warning"
+      ]
+    },
+    "candidate_3.14": {
+      "outcome": "REFUSED_SAFELY",
+      "errors": [
+        "xver_MLPRegressor_mlf.pkl was saved with another version of skforecast and cannot be loaded (No module named 'skforecast.preprocessing.preprocessing'). Run forecast-model-fit to fit it again"
+      ],
+      "warnings": [
+        "InconsistentVersionWarning",
+        "Pandas4Warning"
+      ]
+    },
+    "verdict": "no 3.14-specific difference"
+  },
+  "prev/regressor": {
+    "control": {
+      "outcome": "LOADED_MATCH",
+      "max_abs_diff": 0.0,
+      "max_rel_diff": 0.0,
+      "warnings": []
+    },
+    "today_3.12": {
+      "outcome": "LOADED_MATCH",
+      "max_abs_diff": 0.0,
+      "max_rel_diff": 0.0,
+      "warnings": [
+        "InconsistentVersionWarning"
+      ]
+    },
+    "candidate_3.14": {
+      "outcome": "LOADED_MATCH",
+      "max_abs_diff": 0.0,
+      "max_rel_diff": 0.0,
+      "warnings": [
+        "InconsistentVersionWarning"
+      ]
+    },
+    "verdict": "no 3.14-specific difference (3.12 vs 3.14 prediction diff 0)"
+  },
+  "floor/LinearRegression": {
+    "control": {
+      "outcome": "LOADED_MATCH",
+      "max_abs_diff": 0.0,
+      "max_rel_diff": 0.0,
+      "warnings": []
+    },
+    "today_3.12": {
+      "outcome": "LOADED_MATCH",
+      "max_abs_diff": 0.0,
+      "max_rel_diff": 0.0,
+      "warnings": [
+        "InconsistentVersionWarning",
+        "Pandas4Warning"
+      ]
+    },
+    "candidate_3.14": {
+      "outcome": "LOADED_MATCH",
+      "max_abs_diff": 0.0,
+      "max_rel_diff": 0.0,
+      "warnings": [
+        "InconsistentVersionWarning",
+        "Pandas4Warning"
+      ]
+    },
+    "verdict": "no 3.14-specific difference (3.12 vs 3.14 prediction diff 0)"
+  },
+  "floor/ElasticNet": {
+    "control": {
+      "outcome": "LOADED_MATCH",
+      "max_abs_diff": 0.0,
+      "max_rel_diff": 0.0,
+      "warnings": []
+    },
+    "today_3.12": {
+      "outcome": "LOADED_MATCH",
+      "max_abs_diff": 0.0,
+      "max_rel_diff": 0.0,
+      "warnings": [
+        "InconsistentVersionWarning",
+        "Pandas4Warning"
+      ]
+    },
+    "candidate_3.14": {
+      "outcome": "LOADED_MATCH",
+      "max_abs_diff": 0.0,
+      "max_rel_diff": 0.0,
+      "warnings": [
+        "InconsistentVersionWarning",
+        "Pandas4Warning"
+      ]
+    },
+    "verdict": "no 3.14-specific difference (3.12 vs 3.14 prediction diff 0)"
+  },
+  "floor/KNeighborsRegressor": {
+    "control": {
+      "outcome": "LOADED_MATCH",
+      "max_abs_diff": 0.0,
+      "max_rel_diff": 0.0,
+      "warnings": []
+    },
+    "today_3.12": {
+      "outcome": "LOADED_MATCH",
+      "max_abs_diff": 0.0,
+      "max_rel_diff": 0.0,
+      "warnings": [
+        "InconsistentVersionWarning",
+        "Pandas4Warning"
+      ]
+    },
+    "candidate_3.14": {
+      "outcome": "LOADED_MATCH",
+      "max_abs_diff": 0.0,
+      "max_rel_diff": 0.0,
+      "warnings": [
+        "InconsistentVersionWarning",
+        "Pandas4Warning"
+      ]
+    },
+    "verdict": "no 3.14-specific difference (3.12 vs 3.14 prediction diff 0)"
+  },
+  "floor/RandomForestRegressor": {
+    "control": {
+      "outcome": "LOADED_MATCH",
+      "max_abs_diff": 0.0,
+      "max_rel_diff": 0.0,
+      "warnings": []
+    },
+    "today_3.12": {
+      "outcome": "CRASHED",
+      "detail": "TypeError: __cinit__() takes exactly 4 positional arguments (3 given)",
+      "warnings": [
+        "InconsistentVersionWarning",
+        "Pandas4Warning"
+      ]
+    },
+    "candidate_3.14": {
+      "outcome": "CRASHED",
+      "detail": "TypeError: __cinit__() takes exactly 4 positional arguments (3 given)",
+      "warnings": [
+        "InconsistentVersionWarning",
+        "Pandas4Warning"
+      ]
+    },
+    "verdict": "no 3.14-specific difference"
+  },
+  "floor/GradientBoostingRegressor": {
+    "control": {
+      "outcome": "LOADED_MATCH",
+      "max_abs_diff": 0.0,
+      "max_rel_diff": 0.0,
+      "warnings": []
+    },
+    "today_3.12": {
+      "outcome": "REFUSED_SAFELY",
+      "errors": [
+        "xver_GradientBoostingRegressor_mlf.pkl was saved with another version of skforecast and cannot be loaded (No module named '_loss'). Run forecast-model-fit to fit it again"
+      ],
+      "warnings": [
+        "Pandas4Warning"
+      ]
+    },
+    "candidate_3.14": {
+      "outcome": "REFUSED_SAFELY",
+      "errors": [
+        "xver_GradientBoostingRegressor_mlf.pkl was saved with another version of skforecast and cannot be loaded (No module named '_loss'). Run forecast-model-fit to fit it again"
+      ],
+      "warnings": [
+        "Pandas4Warning"
+      ]
+    },
+    "verdict": "no 3.14-specific difference"
+  },
+  "floor/MLPRegressor": {
+    "control": {
+      "outcome": "LOADED_MATCH",
+      "max_abs_diff": 0.0,
+      "max_rel_diff": 0.0,
+      "warnings": []
+    },
+    "today_3.12": {
+      "outcome": "LOADED_MATCH",
+      "max_abs_diff": 0.0,
+      "max_rel_diff": 0.0,
+      "warnings": [
+        "InconsistentVersionWarning",
+        "Pandas4Warning"
+      ]
+    },
+    "candidate_3.14": {
+      "outcome": "LOADED_MATCH",
+      "max_abs_diff": 0.0,
+      "max_rel_diff": 0.0,
+      "warnings": [
+        "InconsistentVersionWarning",
+        "Pandas4Warning"
+      ]
+    },
+    "verdict": "no 3.14-specific difference (3.12 vs 3.14 prediction diff 0)"
+  },
+  "floor/regressor": {
+    "control": {
+      "outcome": "LOADED_MATCH",
+      "max_abs_diff": 0.0,
+      "max_rel_diff": 0.0,
+      "warnings": []
+    },
+    "today_3.12": {
+      "outcome": "LOADED_MATCH",
+      "max_abs_diff": 0.0,
+      "max_rel_diff": 0.0,
+      "warnings": [
+        "InconsistentVersionWarning"
+      ]
+    },
+    "candidate_3.14": {
+      "outcome": "LOADED_MATCH",
+      "max_abs_diff": 0.0,
+      "max_rel_diff": 0.0,
+      "warnings": [
+        "InconsistentVersionWarning"
+      ]
+    },
+    "verdict": "no 3.14-specific difference (3.12 vs 3.14 prediction diff 0)"
+  }
+}

@@ -1,0 +1,94 @@
+{
+  "environment": {
+    "python": "3.12.16",
+    "implementation": "CPython",
+    "machine": "x86_64",
+    "pickle_default_protocol": 4,
+    "numpy": "2.5.5",
+    "pandas": "3.1.2",
+    "scipy": "1.18.1",
+    "scikit-learn": "1.9.1",
+    "skforecast": "0.19.1",
+    "cvxpy": "1.9.4",
+    "highspy": "1.16.1",
+    "orjson": "3.13.0"
+  },
+  "models": {
+    "LinearRegression": {
+      "pickle_sha256": "f07989aa143d1ad3343780e150c3eee00dcc8cc7edf7ea1488082dc081582285",
+      "pickle_bytes": 57575,
+      "fit_seconds": 0.68,
+      "predictions": 48
+    },
+    "ElasticNet": {
+      "pickle_sha256": "a03de05b0c119efae0bea7a17ecd45f8b5c73b50aafe06761373a058cddfea89",
+      "pickle_bytes": 57249,
+      "fit_seconds": 0.05,
+      "predictions": 48
+    },
+    "KNeighborsRegressor": {
+      "pickle_sha256": "96734edc3be34c2f71e49913cd1386ee968b34563071dfbc7b1321ea2cadc49c",
+      "pickle_bytes": 204721,
+      "fit_seconds": 0.14,
+      "predictions": 48
+    },
+    "RandomForestRegressor": {
+      "pickle_sha256": "6f22d93578c30015b0ca918797ab50f6780f51b795d346fc787a52f94ff6d602",
+      "pickle_bytes": 3120386,
+      "fit_seconds": 1.14,
+      "predictions": 48
+    },
+    "GradientBoostingRegressor": {
+      "pickle_sha256": "72f90502e76bc4db39493bc32501e2f2473c7382b7c4c8907abcb8107da03ebb",
+      "pickle_bytes": 185326,
+      "fit_seconds": 0.37,
+      "predictions": 48
+    },
+    "MLPRegressor": {
+      "pickle_sha256": "3481264e74ba264561517a85ba0b679af6884ff98b10955609f4c7052e689606",
+      "pickle_bytes": 246980,
+      "fit_seconds": 0.3,
+      "predictions": 48
+    },
+    "regressor": {
+      "pickle_sha256": "dccd0181223d7d9e5ef3ce8538ddb16a6af229d02855333701a3ce725c9d0803",
+      "pickle_bytes": 18079
+    }
+  },
+  "timing": {},
+  "shipped_pickles": {
+    "long_train_data.pkl": {
+      "sha256": "94a484f646608ab157cb50a4742d3f2e75fa6d8ac731eed121c52b377d190ec0",
+      "frames": [
+        {
+          "shape": [
+            17524,
+            3
+          ],
+          "columns": [
+            "sensor.power_load_no_var_loads",
+            "sensor.power_photovoltaics",
+            "sensor.p_pv_forecast"
+          ]
+        }
+      ]
+    },
+    "test_df_final.pkl": {
+      "sha256": "1f0ef806eb77af751075fd2cd394e7b9cc4d5211d7a15da0591bb61a96c6ac8d",
+      "frames": [
+        {
+          "shape": [
+            475,
+            3
+          ],
+          "columns": [
+            "sensor.power_load_no_var_loads",
+            "sensor.power_photovoltaics",
+            "sensor.p_pv_forecast"
+          ]
+        }
+      ]
+    }
+  },
+  "peak_rss_mb": 417.4
+}

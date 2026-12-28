@@ -1,0 +1,4 @@
+rootfs_MB 985
+venv_MB 680
+python_install_MB 88
+image .Size (compressed content): 312546324

@@ -1,0 +1,9 @@
+interpreters: 3.12.16 (baseline) vs 3.14.10 (candidate)
+installed Python packages: 77 vs 77
+only in baseline: []
+only in candidate: []
+version differs (1):
+  quart: 0.22.0 -> 0.23.1
+Debian packages: 119 vs 119; differing entries: 0
+py312 rootfs_MB 1190 | venv_MB 867 | python_install_MB 104 | image .Size (compressed content): 385551634 | 
+py314 rootfs_MB 1193 | venv_MB 867 | python_install_MB 108 | image .Size (compressed content): 387532204 | 
