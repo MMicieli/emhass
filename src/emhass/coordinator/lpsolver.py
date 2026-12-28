@@ -368,6 +368,19 @@ def _predictor_corrector(
     return x, w, y, z, s
 
 
+def _stop_reason(
+    err: float, tol: float, mu: float, pobj: float, best_err: float
+) -> tuple[int, str] | None:
+    """(status, message) if the iteration should end here, else None."""
+    if err < tol:
+        return 0, "optimal"
+    if mu < 1e-13 * (1 + abs(pobj)):
+        if best_err < ACCEPT:
+            return 0, "optimal (complementarity exhausted)"
+        return 2, "stalled"
+    return None
+
+
 def _solve(
     c: np.ndarray,
     rows: np.ndarray,
@@ -417,12 +430,9 @@ def _solve(
         # numerically singular and further steps can only lose accuracy.
         if err < best[0]:
             best = (err, x.copy(), y.copy())
-        if err < tol:
-            status, msg = 0, "optimal"
-            break
-        if mu < 1e-13 * (1 + abs(pobj)):
-            status = 0 if best[0] < ACCEPT else 2
-            msg = "optimal (complementarity exhausted)" if status == 0 else "stalled"
+        stop = _stop_reason(err, tol, mu, pobj, best[0])
+        if stop:
+            status, msg = stop
             break
 
         x, w, y, z, s = _predictor_corrector(ne, (x, w, y, z, s), (rb, rc, ru), mu, U)
