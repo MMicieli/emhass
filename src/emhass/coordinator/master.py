@@ -1259,7 +1259,7 @@ class DWCoordinator:
         self,
         max_iter: int = 40,
         gap_tol: float = 1e-3,
-        smoothing: float | str = "auto",  # "auto": 0.8 if a plain battery bids plans, else 0.5
+        smoothing: float | str = "auto",  # "auto": 0.5
         heuristic_columns: bool = True,
         integer: str = "milp",  # milp | maxweight
         polish: bool = True,
@@ -1282,16 +1282,11 @@ class DWCoordinator:
         # (None where not known yet); (-1, max_iter) when finishing
     ) -> DWResult:
         t0 = time.perf_counter()
-        # "auto": a plain battery that bids plans (batteries off the LP)
-        # converges slowly - its optimum lies inside its polytope, which the
-        # master rebuilds one plan at a time. Keeping every plan and pricing
-        # nearer the best-bound prices closed the gap 0.12 -> 0.015 and
-        # 0.25 -> 0.029 in 45 iterations. Otherwise the
-        # bounded pool and the lighter smoothing are as good and leaner.
-        bidding_battery = False  # batteries are held in the master
+        # Batteries are held in the master, so "auto" takes the bounded pool and
+        # the lighter smoothing: as good as the alternatives and leaner.
         if pool == "auto":
-            pool = "full" if bidding_battery else "active"
-        smooth = (0.8 if bidding_battery else 0.5) if smoothing == "auto" else float(smoothing)
+            pool = "active"
+        smooth = 0.5 if smoothing == "auto" else float(smoothing)
         self.pool_used, self.smoothing_used = pool, smooth
         self.seed()
         dt = self.dt
