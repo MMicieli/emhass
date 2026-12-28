@@ -1,0 +1,262 @@
+# Preflight evidence for the Python 3.14 Docker runtime (#1220). Fork-only, never merged or sent upstream.
+name: "Python 3.14 cross-version evidence (preflight)"
+
+on:
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+env:
+  # Head of the staged candidate (fork PR #141): its only change is .python-version 3.12 -> 3.14.
+  CANDIDATE_SHA: a69fdea03844ed04666289c18780955d8c87c1b2
+
+jobs:
+  lock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      # One lockfile for every job, so the interpreter is the only difference between runs.
+      - run: uv lock
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: uvlock
+          path: uv.lock
+          retention-days: 30
+
+  save:
+    needs: lock
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: uvlock
+      - run: uv sync --frozen --python "${{ matrix.python }}" --extra test
+      - name: Fit, persist, predict and optimise
+        run: .venv/bin/python .github/evidence/py_crossversion.py save --out out/save-${{ matrix.python }}
+      - name: Environment record
+        if: always()
+        run: |
+          mkdir -p out
+          uv pip freeze --python .venv/bin/python > out/freeze-${{ matrix.python }}.txt
+          { nproc; grep -m1 'model name' /proc/cpuinfo; free -m | sed -n 2p; } > out/runner-${{ matrix.python }}.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: save-${{ matrix.python }}
+          path: out/
+          retention-days: 30
+
+  load:
+    needs: save
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { saved: "3.12", loaded: "3.14" } # the upgrade
+          - { saved: "3.14", loaded: "3.12" } # a rollback
+          - { saved: "3.12", loaded: "3.12" } # control
+          - { saved: "3.14", loaded: "3.14" } # control
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: uvlock
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: save-${{ matrix.saved }}
+          path: saved
+      - run: uv sync --frozen --python "${{ matrix.loaded }}" --extra test
+      - name: Restore on another interpreter and compare predictions
+        run: >
+          .venv/bin/python .github/evidence/py_crossversion.py load
+          --models saved/save-${{ matrix.saved }}/models
+          --reference saved/save-${{ matrix.saved }}/reference_predictions.json
+          --out out/load-${{ matrix.saved }}-to-${{ matrix.loaded }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: load-${{ matrix.saved }}-to-${{ matrix.loaded }}
+          path: out/
+          retention-days: 30
+
+  compare:
+    needs: save
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: uvlock
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: save-*
+          path: runs
+      - run: uv sync --frozen --python 3.14 --extra test
+      - name: Optimisation equivalence, timing and memory
+        run: |
+          mkdir -p out
+          .venv/bin/python .github/evidence/py_crossversion.py compare runs/save-3.12 runs/save-3.14 --out out/compare | tee out/compare.txt
+          {
+            echo '### Timing and memory (shared runner, one run: indicative only)'
+            echo '```'
+            grep -E '^(timing|peak RSS|pickle bytes)' out/compare.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: compare
+          path: out/
+          retention-days: 30
+
+  pypi-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      # The same two commands as upload-package-to-pypi.yaml. Nothing is published.
+      - name: Build the distribution
+        run: |
+          uv lock
+          uv build --python "${{ matrix.python }}" --out-dir dist
+          mkdir -p out
+          ls -l dist | tee out/dist-${{ matrix.python }}.txt
+          ls dist/*.whl | sed 's#.*/##' > out/wheel-name-${{ matrix.python }}.txt
+          python3 - "${{ matrix.python }}" <<'PY'
+          import glob, hashlib, sys, zipfile
+          v = sys.argv[1]
+          whl = glob.glob("dist/*.whl")[0]
+          z = zipfile.ZipFile(whl)
+          with open(f"out/wheel-members-{v}.txt", "w") as f:
+              for n in sorted(z.namelist()):
+                  f.write(f"{hashlib.sha256(z.read(n)).hexdigest()}  {n}\n")
+          meta = [n for n in z.namelist() if n.endswith("/METADATA")][0]
+          keep = ("Metadata-Version", "Requires-Python", "Name", "Version")
+          with open(f"out/metadata-{v}.txt", "w") as f:
+              for line in z.read(meta).decode().splitlines():
+                  if line.startswith(keep):
+                      f.write(line + "\n")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pypi-${{ matrix.python }}
+          path: out/
+          retention-days: 30
+
+  pypi-compare:
+    needs: pypi-build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: pypi-*
+          path: p
+      - name: Wheel built on 3.12 versus 3.14
+        run: |
+          diffs=0
+          cat p/pypi-3.12/wheel-name-3.12.txt p/pypi-3.14/wheel-name-3.14.txt
+          if cmp -s p/pypi-3.12/wheel-name-3.12.txt p/pypi-3.14/wheel-name-3.14.txt; then echo "wheel file names identical"; else echo "wheel file names DIFFER"; diffs=1; fi
+          if diff p/pypi-3.12/wheel-members-3.12.txt p/pypi-3.14/wheel-members-3.14.txt; then echo "all wheel members byte-identical"; else echo "wheel members DIFFER"; diffs=1; fi
+          if diff p/pypi-3.12/metadata-3.12.txt p/pypi-3.14/metadata-3.14.txt; then echo "metadata identical"; else echo "metadata DIFFERS"; diffs=1; fi
+          { echo '### PyPI build 3.12 vs 3.14'; echo "differences found: $diffs"; } >> "$GITHUB_STEP_SUMMARY"
+          exit $diffs
+
+  docker-size:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build the baseline (Python 3.12) and the candidate (Python 3.14), amd64
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cp .python-version out/baseline-python-version.txt
+          docker build --build-arg TARGETARCH=amd64 --build-arg os_version=debian -t emhass:py312 .
+          git fetch --depth 1 origin "$CANDIDATE_SHA"
+          git show "$CANDIDATE_SHA:.python-version" > .python-version   # exactly the candidate's one-line change
+          cp .python-version out/candidate-python-version.txt
+          docker build --build-arg TARGETARCH=amd64 --build-arg os_version=debian -t emhass:py314 .
+      - name: Size, packages, start-up time and memory
+        run: |
+          set -euo pipefail
+          for t in py312 py314; do
+            img=emhass:$t
+            {
+              echo "== $t"
+              echo "interpreter: $(docker run --rm --entrypoint /app/.venv/bin/python $img -c 'import sys;print(sys.version.split()[0])')"
+              echo "image_bytes: $(docker image inspect $img --format '{{.Size}}')"
+              echo "compressed_bytes: $(docker save $img | gzip -c | wc -c)"
+              echo "-- largest layers"
+              docker history --no-trunc --format '{{.Size}} | {{.CreatedBy}}' $img | head -6 | cut -c1-140
+            } | tee -a out/docker-$t.txt
+            docker run --rm --entrypoint /bin/cat $img uv.lock > out/uv-$t.lock
+            docker run -d --name c-$t --network none $img > /dev/null
+            start=$(date +%s.%N)
+            s=""
+            for i in $(seq 1 90); do
+              s=$(docker exec c-$t python -c "import http.client; c=http.client.HTTPConnection('127.0.0.1',5000,timeout=5); c.request('GET','/healthz'); print(c.getresponse().status)" 2>/dev/null || true)
+              if [ "$s" = 200 ] || [ "$s" = 503 ]; then break; fi
+              sleep 1
+            done
+            echo "healthz ${s:-none} after $(python3 -c "import time;print(round(time.time()-$start,1))") s" | tee -a out/docker-$t.txt
+            echo "initialisation_completed_lines: $(docker logs c-$t 2>&1 | grep -c 'Full initialization completed' || true)" | tee -a out/docker-$t.txt
+            echo "memory right after start: $(docker stats --no-stream --format '{{.MemUsage}}' c-$t)" | tee -a out/docker-$t.txt
+            sleep 30
+            echo "memory 30 s later:        $(docker stats --no-stream --format '{{.MemUsage}}' c-$t)" | tee -a out/docker-$t.txt
+            docker logs c-$t > out/container-$t.log 2>&1 || true
+            docker stop c-$t > /dev/null
+          done
+          python3 - <<'PY' | tee out/lock-diff.txt
+          import pathlib, re
+          def load(p):
+              t = pathlib.Path(p).read_text()
+              return dict(re.findall(r'\[\[package\]\]\nname = "([^"]+)"\nversion = "([^"]+)"', t))
+          a, b = load("out/uv-py312.lock"), load("out/uv-py314.lock")
+          d = [(n, a.get(n), b.get(n)) for n in sorted(set(a) | set(b)) if a.get(n) != b.get(n)]
+          print(f"packages that differ between the two lockfiles: {len(a)} vs {len(b)} packages, {len(d)} differ (name: 3.12 -> 3.14)")
+          for n, x, y in d[:60]:
+              print(f"  {n}: {x} -> {y}")
+          PY
+          {
+            echo '### Docker image comparison (amd64; baseline 3.12 vs candidate 3.14)'
+            echo '```'
+            cat out/docker-py312.txt out/docker-py314.txt out/lock-diff.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: docker-size
+          path: out/
+          retention-days: 30
