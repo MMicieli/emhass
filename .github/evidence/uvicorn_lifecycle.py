@@ -345,6 +345,34 @@ def check_max_requests() -> None:
             server.proc.kill()
 
 
+def check_max_requests_control() -> None:
+    """Negative control: under the shipped default (MAX_REQUESTS=0) the worker is never replaced.
+
+    Shows the replacement seen with MAX_REQUESTS=50 is caused by the limit and that the check can
+    tell a restart from no restart.
+    """
+    server = Server("max-requests-control")
+    try:
+        ready, _ = server.wait_ready()
+        record("max_requests control: server starts with the shipped default", ready)
+        if not ready:
+            return
+        before = server.workers()
+        for _ in range(200):
+            http_status(API_PORT, "/healthz")
+        time.sleep(3)
+        after = server.workers()
+        record(
+            "max_requests control: no replacement after 200 requests at the default",
+            after == before and len(after) == 1,
+            f"workers {before} -> {after}",
+        )
+        server.stop()
+    finally:
+        if server.proc.poll() is None:
+            server.proc.kill()
+
+
 def check_trust_control() -> None:
     """Negative control: with every forwarder trusted the same spoof must get through.
 
@@ -400,6 +428,7 @@ def main() -> int:
         if server.proc.poll() is None:
             server.proc.kill()
     check_max_requests()
+    check_max_requests_control()
     check_trust_control()
     failed = [r for r in results if r["result"] == "FAIL"]
     (OUT / "results.json").write_text(
