@@ -1,0 +1,15 @@
+== py314
+interpreter: 3.14.10
+image_bytes: 387534386
+compressed_bytes: 385220791
+-- largest layers
+0B | ENTRYPOINT ["/usr/bin/tini" "--" "/bin/bash" "-c" "set -e && results_dir=\"${DATA_PATH:-/data}\" && if [ ! -f \"$results_dir/long_train
+0B | LABEL io.hass.name=emhass io.hass.description=EMHASS: Energy Management for Home Assistant io.hass.version= io.hass.type=addon io.hass.
+0B | ARG BUILD_VERSION=
+0B | ARG build_version
+927MB | RUN |1 TARGETARCH=amd64 /bin/bash -o pipefail -c apt-get update     && apt-get install -y --no-install-recommends         gcc       
+582kB | COPY data/long_train_data.pkl /app/data/long_train_data.pkl # buildkit
+healthz 503 after 6.4 s
+initialisation_completed_lines: 1
+memory right after start: 232.8MiB / 15.61GiB
+memory 30 s later:        232.4MiB / 15.61GiB

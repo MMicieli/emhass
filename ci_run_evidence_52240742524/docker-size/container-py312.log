@@ -1,0 +1,17 @@
+Initializing data: Copying default PKL file...
+Initializing data: Copying default CSV file...
+[2026-12-28 06:38:59,825] WARNING in api_auth: No emhass_api_token was configured, so EMHASS generated one and saved it to /data/emhass_api_token. Send it as 'Authorization: Bearer <token>'. In the Home Assistant add-on, open the web UI and choose API token.
+[2026-12-28 06:38:59,867] INFO in api_auth: API access control is on (a newly generated token kept in the data folder)
+[2026-12-28 06:38:59,867] INFO in browser_guard: Frames: only EMHASS's own origin may show EMHASS in a frame (see EMHASS_FRAME_ANCESTORS).
+[2026-12-28 06:38:59,869] INFO in utils: config.json does not exist, or has not been passed. config parameters may default to config_defaults.json
+[2026-12-28 06:38:59,869] INFO in utils: you may like to generate the config.json file on the configuration page
+[2026-12-28 06:38:59,871] WARNING in utils: Some secret parameters values are still matching their defaults
+[2026-12-28 06:38:59,874] INFO in web_server: Launching the emhass webserver at: http://0.0.0.0:5000
+[2026-12-28 06:38:59,874] INFO in web_server: Home Assistant data fetch will be performed using url: https://homeassistant.invalid:8123/
+[2026-12-28 06:38:59,874] INFO in web_server: The data path is: /data
+[2026-12-28 06:38:59,874] INFO in web_server: The config path is: /share/config.json
+[2026-12-28 06:38:59,874] INFO in web_server: The logging is: INFO
+[2026-12-28 06:38:59,874] INFO in web_server: Using core emhass version: 0.21.0
+[2026-12-28 06:38:59,875] INFO in web_server: WebSocket, InfluxDB and VictoriaMetrics modes disabled - using REST API for data retrieval
+[2026-12-28 06:38:59,875] INFO in web_server: Initialization complete
+[2026-12-28 06:38:59,875] INFO in web_server: Full initialization completed

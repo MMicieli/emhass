@@ -1,0 +1,127 @@
+{
+  "environment": {
+    "python": "3.14.4",
+    "implementation": "CPython",
+    "machine": "x86_64",
+    "pickle_default_protocol": 5,
+    "numpy": "2.5.5",
+    "pandas": "3.1.2",
+    "scipy": "1.18.1",
+    "scikit-learn": "1.10.0",
+    "skforecast": "0.28.0",
+    "cvxpy": "1.10.0",
+    "highspy": "1.16.1",
+    "orjson": "3.13.0"
+  },
+  "models": {
+    "LinearRegression": {
+      "pickle_sha256": "7d6241ddbe2f42cb56dca6c478ec5b2036f7df74386d4d62c7007e8418eef351",
+      "pickle_bytes": 89022,
+      "fit_seconds": 0.5,
+      "predictions": 48
+    },
+    "ElasticNet": {
+      "pickle_sha256": "b64c8a54f4c6014347d33ec57e6595d15e1861cd638af485208d11f2a41011d0",
+      "pickle_bytes": 88652,
+      "fit_seconds": 0.02,
+      "predictions": 48
+    },
+    "KNeighborsRegressor": {
+      "pickle_sha256": "842c01c2cd62b28003156a617b6cf1e55375d468aef08a2bbddaa3e3af2093c3",
+      "pickle_bytes": 239488,
+      "fit_seconds": 0.04,
+      "predictions": 48
+    },
+    "RandomForestRegressor": {
+      "pickle_sha256": "292c7b8763b837a3c40fddb75d429a9592abe81e5e9935cb3fda801675b160df",
+      "pickle_bytes": 4548064,
+      "fit_seconds": 0.36,
+      "predictions": 48
+    },
+    "GradientBoostingRegressor": {
+      "pickle_sha256": "984217fb349f77d40bdf48ae774ae2fd3f8891af7f4576d95284b91c5f9b291c",
+      "pickle_bytes": 309344,
+      "fit_seconds": 0.25,
+      "predictions": 48
+    },
+    "MLPRegressor": {
+      "pickle_sha256": "667f4e0f258cc5f65ca8720b12f8c3dc2cfc26121726f029d3805254df148030",
+      "pickle_bytes": 279089,
+      "fit_seconds": 0.07,
+      "predictions": 48
+    },
+    "regressor": {
+      "pickle_sha256": "6c18dcc6a5e23b172a6d9dfb52cc484baaa95b97ab7c0e9ac86f17685e90155e",
+      "pickle_bytes": 18095
+    }
+  },
+  "timing": {
+    "dayahead-optim": {
+      "first_run_s": 0.157,
+      "median_s": 0.071,
+      "min_s": 0.068,
+      "runs": [
+        0.157,
+        0.069,
+        0.068,
+        0.071,
+        0.087
+      ],
+      "rows": 48,
+      "status": [
+        "Optimal"
+      ]
+    },
+    "naive-mpc-optim": {
+      "first_run_s": 0.211,
+      "median_s": 0.041,
+      "min_s": 0.038,
+      "runs": [
+        0.211,
+        0.099,
+        0.039,
+        0.041,
+        0.038
+      ],
+      "rows": 24,
+      "status": [
+        "Optimal"
+      ]
+    }
+  },
+  "shipped_pickles": {
+    "long_train_data.pkl": {
+      "sha256": "94a484f646608ab157cb50a4742d3f2e75fa6d8ac731eed121c52b377d190ec0",
+      "frames": [
+        {
+          "shape": [
+            17524,
+            3
+          ],
+          "columns": [
+            "sensor.power_load_no_var_loads",
+            "sensor.power_photovoltaics",
+            "sensor.p_pv_forecast"
+          ]
+        }
+      ]
+    },
+    "test_df_final.pkl": {
+      "sha256": "1f0ef806eb77af751075fd2cd394e7b9cc4d5211d7a15da0591bb61a96c6ac8d",
+      "frames": [
+        {
+          "shape": [
+            475,
+            3
+          ],
+          "columns": [
+            "sensor.power_load_no_var_loads",
+            "sensor.power_photovoltaics",
+            "sensor.p_pv_forecast"
+          ]
+        }
+      ]
+    }
+  },
+  "peak_rss_mb": 332.7
+}

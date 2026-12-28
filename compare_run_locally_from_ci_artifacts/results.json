@@ -1,0 +1,33 @@
+{
+  "environment": {
+    "python": "3.13.15",
+    "implementation": "CPython",
+    "machine": "AMD64",
+    "pickle_default_protocol": 4,
+    "numpy": "2.5.5",
+    "pandas": "3.1.2",
+    "scipy": "1.18.1",
+    "scikit-learn": "1.10.0",
+    "skforecast": "0.28.0",
+    "cvxpy": "1.10.0",
+    "highspy": "1.16.1",
+    "orjson": "3.13.0"
+  },
+  "results": [
+    {
+      "check": "compare: library versions are identical",
+      "result": "PASS",
+      "detail": "identical"
+    },
+    {
+      "check": "compare: dayahead-optim plans match between interpreters",
+      "result": "PASS",
+      "detail": "shape (48, 18) vs (48, 18), max abs diff 0"
+    },
+    {
+      "check": "compare: naive-mpc-optim plans match between interpreters",
+      "result": "PASS",
+      "detail": "shape (24, 18) vs (24, 18), max abs diff 0"
+    }
+  ]
+}

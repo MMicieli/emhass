@@ -1,0 +1,3 @@
+4
+model name	: Intel(R) Xeon(R) 6975P-C
+Mem:           15700        1807       11279          46        2989       13893

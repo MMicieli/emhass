@@ -1,0 +1,3 @@
+4
+model name	: Intel(R) Xeon(R) 6973P-C
+Mem:           15982        2129       11038          45        3199       13852

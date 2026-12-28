@@ -1,0 +1,14 @@
+[PASS] compare: library versions are identical: identical
+[PASS] compare: dayahead-optim plans match between interpreters: shape (48, 18) vs (48, 18), max abs diff 0
+timing dayahead-optim: A first 0.228s median 0.072s | B first 0.157s median 0.071s
+[PASS] compare: naive-mpc-optim plans match between interpreters: shape (24, 18) vs (24, 18), max abs diff 0
+timing naive-mpc-optim: A first 0.1s median 0.035s | B first 0.211s median 0.041s
+peak RSS MB: A 304.2 | B 332.7
+pickle bytes LinearRegression: A 89056 | B 89022
+pickle bytes ElasticNet: A 88686 | B 88652
+pickle bytes KNeighborsRegressor: A 239525 | B 239488
+pickle bytes RandomForestRegressor: A 4548098 | B 4548064
+pickle bytes GradientBoostingRegressor: A 309381 | B 309344
+pickle bytes MLPRegressor: A 279126 | B 279089
+pickle bytes regressor: A 18095 | B 18095
+3 passed, 0 failed
