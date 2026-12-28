@@ -1208,7 +1208,6 @@ class DWCoordinator:
         fixed = self._fix_onoff(w_int)
         if not fixed:
             return
-        dt = self.dt
         for k in range(iters):
             rmp, lam, pi, _, bplans = self.solve_master()
             weights = self.split_weights(lam)
@@ -1217,11 +1216,7 @@ class DWCoordinator:
             added = 0
             for d in self.devices:
                 if d.key not in fixed:
-                    added += d.add(self.price_oracle(d, self.price_of(pi, d) / dt))
-                    if heuristic_columns:
-                        others = {k: v for k, v in powers.items() if k != d.key}
-                        added += d.add(self.load_aware_oracle(d, others, self.price_of(pi, d) / dt))
-                        added += self._add_contained(d, self.price_of(pi, d) / dt)
+                    added += self._price_free(d, pi, powers, heuristic_columns)
             history.append(
                 {
                     "iter": f"dive {k + 1}",
@@ -1235,6 +1230,16 @@ class DWCoordinator:
             )
             if added == 0:
                 break
+
+    def _price_free(self, d: Device, pi: np.ndarray, powers: dict, heuristic_columns: bool) -> int:
+        """Price one unfixed device in a dive round -> how many plans were new."""
+        dt = self.dt
+        added = d.add(self.price_oracle(d, self.price_of(pi, d) / dt))
+        if heuristic_columns:
+            others = {k: v for k, v in powers.items() if k != d.key}
+            added += d.add(self.load_aware_oracle(d, others, self.price_of(pi, d) / dt))
+            added += self._add_contained(d, self.price_of(pi, d) / dt)
+        return added
 
     def _fix_onoff(self, w_int: dict[str, np.ndarray]) -> set[str]:
         """Cut each on/off device's pool to its heaviest runnable plan in `w_int`.
