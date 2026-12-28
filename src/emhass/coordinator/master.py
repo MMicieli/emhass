@@ -1205,16 +1205,9 @@ class DWCoordinator:
         except RuntimeError:
             return
         w_int = self.split_weights(lam_int)
-        onoff = lambda d: bool(getattr(d.cfg, "onoff", not d.modulating))  # noqa: E731
-        fixed = {d.key for d in self.devices if onoff(d)}
-        if not fixed or len(fixed) == len(self.devices):
+        fixed = self._fix_onoff(w_int)
+        if not fixed:
             return
-        for d in self.devices:
-            if d.key in fixed:
-                runnable = np.array(
-                    [wi if c.runnable else -1.0 for wi, c in zip(w_int[d.key], d.columns)]
-                )
-                d.columns = [d.columns[int(np.argmax(runnable))]]
         dt = self.dt
         for k in range(iters):
             rmp, lam, pi, _, bplans = self.solve_master()
@@ -1242,6 +1235,24 @@ class DWCoordinator:
             )
             if added == 0:
                 break
+
+    def _fix_onoff(self, w_int: dict[str, np.ndarray]) -> set[str]:
+        """Cut each on/off device's pool to its heaviest runnable plan in `w_int`.
+
+        Returns the keys fixed: none, with every pool left alone, if every
+        device or none is on/off.
+        """
+        onoff = lambda d: bool(getattr(d.cfg, "onoff", not d.modulating))  # noqa: E731
+        fixed = {d.key for d in self.devices if onoff(d)}
+        if not fixed or len(fixed) == len(self.devices):
+            return set()
+        for d in self.devices:
+            if d.key in fixed:
+                runnable = np.array(
+                    [wi if c.runnable else -1.0 for wi, c in zip(w_int[d.key], d.columns)]
+                )
+                d.columns = [d.columns[int(np.argmax(runnable))]]
+        return fixed
 
     def extra_price_points(
         self, pi: np.ndarray, center: np.ndarray | None, it: int

@@ -322,8 +322,14 @@ class SiteConfig:
             raise ValueError("cannot set `batteries` without `battery`; battery is index 0")
         for dev in self.battery_list:
             dev.validate()
-        seen: set[str] = set()
-        names: set[str] = {MAIN}
+        seen: set[str] = set()  # devices already placed
+        names: set[str] = {MAIN}  # nodes and connections already named
+        self._validate_connections(seen, names)
+        self._validate_submeters(seen, names)
+        self._validate_parents(names)
+        self._validate_set_limits()
+
+    def _validate_connections(self, seen: set[str], names: set[str]) -> None:
         for c in self.connections:
             c.validate()
             if c.name == RESERVED_BUS or c.name.startswith(RESERVED_SET_PREFIX):
@@ -334,6 +340,8 @@ class SiteConfig:
             if seen & set(c.members):
                 raise ValueError(f"{c.name}: a device is in two places")
             seen |= set(c.members)
+
+    def _validate_submeters(self, seen: set[str], names: set[str]) -> None:
         for sm in self.submeters:
             sm.validate()
             if sm.name == RESERVED_BUS or sm.name.startswith(RESERVED_SET_PREFIX):
@@ -345,6 +353,8 @@ class SiteConfig:
             if seen & set(sm.keys):
                 raise ValueError(f"{sm.name}: a device is behind two sub-meters")
             seen |= set(sm.keys)
+
+    def _validate_parents(self, names: set[str]) -> None:
         for sm in self.submeters:
             if sm.parent is not None and sm.parent not in names:
                 raise ValueError(f"{sm.name}: no parent {sm.parent!r}")
@@ -355,6 +365,8 @@ class SiteConfig:
                 node, steps = parent[node], steps + 1
                 if steps > len(parent):
                     raise ValueError(f"{sm.name}: its parents form a loop")
+
+    def _validate_set_limits(self) -> None:
         set_names: set[str] = set()
         for lim in self.set_limits:
             lim.validate()
