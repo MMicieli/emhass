@@ -30,6 +30,7 @@ import statistics
 import sys
 import tempfile
 import time
+import warnings
 
 import numpy as np
 import orjson
@@ -424,6 +425,115 @@ async def run_load(models: pathlib.Path, reference_file: pathlib.Path, out: path
     )
 
 
+GUIDANCE = (
+    "fit it again",
+    "fit again",
+    "forecast-model-fit",
+    "regressor-model-fit",
+    "refit",
+    "re-fit",
+)
+
+
+async def run_classify(
+    models: pathlib.Path, reference_file: pathlib.Path, out: pathlib.Path
+) -> None:
+    """Restore models saved elsewhere (possibly with older libraries) and classify what happens.
+
+    Outcomes: LOADED_MATCH, LOADED_DIFFERENT (restored but predicts differently: unsafe unless the
+    difference is explained), REFUSED_SAFELY (not loaded, error names a refit), REFUSED_NO_GUIDANCE,
+    CRASHED (an exception escaped). Nothing here is a pass or fail; the workflow compares outcomes.
+    """
+    out.mkdir(parents=True, exist_ok=True)
+    reference = json.loads(reference_file.read_text())
+    saved = json.loads((reference_file.parent / "summary.json").read_text())
+    conf = make_conf(pathlib.Path(tempfile.mkdtemp(prefix="xver-classify-")))
+    logger, _ = utils.get_logger("xver", conf, save_to_file=False)
+    shutil.copytree(models, conf["data_path"], dirs_exist_ok=True)
+    errors: list[str] = []
+
+    class Capture(logging.Handler):
+        def emit(self, rec):
+            if rec.levelno >= logging.ERROR:
+                errors.append(rec.getMessage()[:300])
+
+    logger.addHandler(Capture())
+    outcomes: dict[str, dict] = {}
+    predictions: dict[str, list[float]] = {}
+
+    def judge(name: str, pred, caught) -> None:
+        warned = sorted({w.category.__name__ for w in caught})
+        if pred is None or pred is False:
+            guided = any(g in e.lower() for e in errors for g in GUIDANCE)
+            outcomes[name] = {
+                "outcome": "REFUSED_SAFELY" if guided else "REFUSED_NO_GUIDANCE",
+                "errors": errors[:2],
+                "warnings": warned,
+            }
+            return
+        got = np.atleast_1d(np.asarray(getattr(pred, "to_numpy", lambda: pred)(), dtype=float))
+        want = np.asarray(reference[name], dtype=float)
+        predictions[name] = [float(v) for v in got]
+        if got.shape != want.shape:
+            outcomes[name] = {
+                "outcome": "LOADED_DIFFERENT",
+                "detail": f"shape {got.shape} vs {want.shape}",
+                "warnings": warned,
+            }
+            return
+        diff = float(np.max(np.abs(got - want)))
+        rel = diff / max(float(np.max(np.abs(want))), 1e-12)
+        match = bool(np.allclose(got, want, rtol=RTOL, atol=ATOL))
+        outcomes[name] = {
+            "outcome": "LOADED_MATCH" if match else "LOADED_DIFFERENT",
+            "max_abs_diff": diff,
+            "max_rel_diff": rel,
+            "warnings": warned,
+        }
+
+    with time_machine.travel(FROZEN, tick=False):
+        for name in [*SKLEARN_MODELS, "regressor"]:
+            errors.clear()
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                try:
+                    if name == "regressor":
+                        input_data_dict = await regressor_input(
+                            conf, logger, "regressor-model-predict"
+                        )
+                        pred = await regressor_model_predict(input_data_dict, logger, debug=False)
+                    else:
+                        input_data_dict = await prepared_input(
+                            conf, logger, name, "forecast-model-predict"
+                        )
+                        pred = await forecast_model_predict(input_data_dict, logger, debug=False)
+                except Exception as exc:  # noqa: BLE001 - an escaping exception is the finding
+                    outcomes[name] = {
+                        "outcome": "CRASHED",
+                        "detail": f"{type(exc).__name__}: {exc}"[:300],
+                        "warnings": sorted({w.category.__name__ for w in caught}),
+                    }
+                    print(f"{name}: CRASHED {type(exc).__name__}", flush=True)
+                    continue
+            judge(name, pred, caught)
+            print(
+                f"{name}: {outcomes[name]['outcome']} {outcomes[name].get('max_abs_diff', '')} "
+                f"{outcomes[name].get('warnings', '')}",
+                flush=True,
+            )
+    (out / "outcomes.json").write_text(
+        json.dumps(
+            {
+                "environment": environment(),
+                "saved_by": saved["environment"],
+                "outcomes": outcomes,
+                "predictions": predictions,
+            },
+            indent=2,
+        )
+    )
+
+
 def run_compare(a: pathlib.Path, b: pathlib.Path, out: pathlib.Path) -> None:
     out.mkdir(parents=True, exist_ok=True)
     sa = json.loads((a / "summary.json").read_text())
@@ -492,6 +602,10 @@ def main() -> int:
     ld.add_argument("--models", type=pathlib.Path, required=True)
     ld.add_argument("--reference", type=pathlib.Path, required=True)
     ld.add_argument("--out", type=pathlib.Path, required=True)
+    cl = sub.add_parser("classify")
+    cl.add_argument("--models", type=pathlib.Path, required=True)
+    cl.add_argument("--reference", type=pathlib.Path, required=True)
+    cl.add_argument("--out", type=pathlib.Path, required=True)
     c = sub.add_parser("compare")
     c.add_argument("a", type=pathlib.Path)
     c.add_argument("b", type=pathlib.Path)
@@ -501,6 +615,9 @@ def main() -> int:
         asyncio.run(run_save(args.out))
     elif args.mode == "load":
         asyncio.run(run_load(args.models, args.reference, args.out))
+    elif args.mode == "classify":
+        asyncio.run(run_classify(args.models, args.reference, args.out))
+        return 0  # outcomes are findings, not pass/fail: the workflow's summary step judges them
     else:
         run_compare(args.a, args.b, args.out)
     return finish(args.out)
