@@ -621,8 +621,6 @@ class DWCoordinator:
             (rc[0][1], cost, up) for rc, cost, up in blocks if rc[0][0] == 0 and len(rc) == 1
         ]
 
-    # ---------------------------------------------------------------- solvers
-
     def _inflow_cap(self) -> np.ndarray:
         """A finite bound per slot on any flow of the meter block."""
         fc, cfg, topo = self.fc, self.cfg, self.topo
@@ -680,7 +678,7 @@ class DWCoordinator:
         rhs[r * n : (r + 1) * n] = self.d if root == MAIN else -pv
 
     def _add_node_blocks(
-        self, node: str, inf: np.ndarray, bn: np.ndarray, blocks: list, rhs: np.ndarray
+        self, node: str, inf: np.ndarray, bn: float, blocks: list, rhs: np.ndarray
     ) -> None:
         """A node's link to its parent (both directions) and its clipped PV."""
         g, fc, dt = self.cfg.grid, self.fc, self.dt
@@ -717,7 +715,7 @@ class DWCoordinator:
         rhs[r * n : (r + 1) * n] = -pv
 
     def _add_set_limit_blocks(
-        self, lim: SetLimit, inf: np.ndarray, bn: np.ndarray, blocks: list
+        self, lim: SetLimit, inf: np.ndarray, bn: float, blocks: list
     ) -> None:
         """A set limit's row: its members' total within the limit, and beyond."""
         dt, n = self.dt, self.n
@@ -737,6 +735,7 @@ class DWCoordinator:
         if lim.max_export_kw is not None:
             blocks.append(([(r, -1.0)], _per_slot(bn * dt, n), _per_slot(inf, n)))
 
+    # ---------------------------------------------------------------- solvers
     def _lp(
         self,
         c: np.ndarray,
@@ -794,14 +793,6 @@ class DWCoordinator:
             raise RuntimeError(f"integer master failed: {res.message}")
         return res.x, res.fun
 
-    @overload
-    def solve_master(
-        self, integer: Literal[False] = ..., time_limit: float = ..., node_limit: int = ...
-    ) -> tuple[float, np.ndarray, np.ndarray, np.ndarray, dict[str, Column]]: ...
-    @overload
-    def solve_master(
-        self, integer: Literal[True], time_limit: float = ..., node_limit: int = ...
-    ) -> tuple[float, np.ndarray, None, None, dict[str, Column]]: ...
     def _add_plan_columns(self, j: int, lp: tuple, integer: bool) -> int:
         """Write every device's pooled plans from column `j` -> the next free one."""
         c, mat, ub = lp
@@ -867,6 +858,14 @@ class DWCoordinator:
             j += len(dev.columns)
         return groups
 
+    @overload
+    def solve_master(
+        self, integer: Literal[False] = ..., time_limit: float = ..., node_limit: int = ...
+    ) -> tuple[float, np.ndarray, np.ndarray, np.ndarray, dict[str, Column]]: ...
+    @overload
+    def solve_master(
+        self, integer: Literal[True], time_limit: float = ..., node_limit: int = ...
+    ) -> tuple[float, np.ndarray, None, None, dict[str, Column]]: ...
     def solve_master(
         self, integer: bool = False, time_limit: float = 30.0, node_limit: int = 150
     ) -> tuple[float, np.ndarray, np.ndarray | None, np.ndarray | None, dict[str, Column]]:
@@ -1367,7 +1366,8 @@ class DWCoordinator:
     def _price_free(self, d: Device, pi: np.ndarray, powers: dict, heuristic_columns: bool) -> int:
         """Price one unfixed device in a dive round -> how many plans were new."""
         dt = self.dt
-        added = d.add(self.price_oracle(d, self.price_of(pi, d) / dt))
+        added = 0
+        added += d.add(self.price_oracle(d, self.price_of(pi, d) / dt))
         if heuristic_columns:
             others = {k: v for k, v in powers.items() if k != d.key}
             added += d.add(self.load_aware_oracle(d, others, self.price_of(pi, d) / dt))
@@ -1648,7 +1648,7 @@ class DWCoordinator:
 
             # "If we stopped now": recover from the pool as it stands. Costs a
             # small MILP per iteration, so only when asked.
-            anytime_rec = {}
+            anytime_rec: dict = {}
             if anytime:
                 anytime_rec, best_plan_val, incumbent = self._snapshot(
                     integer, weights, bplans, best_plan_val, incumbent
