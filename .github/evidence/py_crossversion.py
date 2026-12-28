@@ -274,7 +274,12 @@ async def run_save(out: pathlib.Path) -> None:
         )
 
         # optimisation: equivalence, timing and memory
-        for action in ("dayahead-optim", "naive-mpc-optim"):
+        optim_actions = (
+            ()
+            if os.environ.get("XVER_MODELS_ONLY") == "1"
+            else ("dayahead-optim", "naive-mpc-optim")
+        )
+        for action in optim_actions:
             durations: list[float] = []
             frame = None
             for _ in range(OPTIM_REPEATS):
