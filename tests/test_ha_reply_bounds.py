@@ -1056,6 +1056,8 @@ class TestParticipantStateRead(unittest.TestCase):
 class TestSupervisorConfigStatus(unittest.IsolatedAsyncioTestCase):
     @patch.dict(os.environ, {"SUPERVISOR_TOKEN": "sv-token"})
     async def test_only_a_2xx_reply_is_read(self):
+        url = "http://supervisor/core/api/config"
+        # HTTP gives a 304 no body, so that case only checks that the options are used
         for status in (301, 304, 307, 399):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
                 path = pathlib.Path(tmp) / "options.json"
@@ -1064,7 +1066,7 @@ class TestSupervisorConfigStatus(unittest.IsolatedAsyncioTestCase):
                 conf["data_path"] = pathlib.Path(tmp)
                 async with _served("supervisor") as server:
                     server.get(
-                        "http://supervisor/core/api/config",
+                        url,
                         status=status,
                         payload={
                             "time_zone": "Pacific/Kiritimati",
@@ -1077,6 +1079,7 @@ class TestSupervisorConfigStatus(unittest.IsolatedAsyncioTestCase):
                     _, secrets = await utils.build_secrets(
                         conf, logger, options_path=str(path), secrets_path=""
                     )
+                self.assertEqual([r.url for r in server.requests], [url])
                 self.assertNotEqual(secrets.get("time_zone"), "Pacific/Kiritimati")
 
 
@@ -2120,14 +2123,16 @@ class TestRestTimeouts(unittest.IsolatedAsyncioTestCase):
             response, _ = await rh.post_data(data, 0, SENSOR, "power", "W", "Load", "power")
             return response.ok
 
+        config = ("GET", f"{base}api/config")
+        state = f"{base}api/states/{SENSOR}"
         calls = {
-            "the configuration request": rh.get_ha_config,
-            f"the live state request for {SENSOR}": live,
-            f"the post to {SENSOR}": post,
-            "scalar post": lambda: rh.post_scalar_sensor(SENSOR, 1.0, {}),
+            "the configuration request": (rh.get_ha_config, config),
+            f"the live state request for {SENSOR}": (live, ("GET", state)),
+            f"the post to {SENSOR}": (post, ("POST", state)),
+            "scalar post": (lambda: rh.post_scalar_sensor(SENSOR, 1.0, {}), ("POST", state)),
         }
         try:
-            for what, call in calls.items():
+            for what, (call, expected) in calls.items():
                 with self.subTest(what), _failing_requests(TimeoutError()) as request:
                     with self.assertLogs(logger, level="ERROR") as logs:
                         self.assertFalse(await call())
@@ -2137,10 +2142,7 @@ class TestRestTimeouts(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("60 s for the call, 10 s to connect and 30 s between", text)
                     self.assertNotIn("TimeoutError", text)
                     request.assert_awaited()
-                    for sent in request.await_args_list:
-                        self.assertIn(
-                            sent.args[1], (f"{base}api/config", f"{base}api/states/{SENSOR}")
-                        )
+                    self.assertEqual({sent.args for sent in request.await_args_list}, {expected})
         finally:
             await rh.close()
 

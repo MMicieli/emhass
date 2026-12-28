@@ -43,6 +43,7 @@ import trustme
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 from aiohttp.test_utils import TestServer
+from multidict import CIMultiDict
 
 __all__ = ["HttpTestServer", "NetworkBlocked"]
 
@@ -131,10 +132,13 @@ class HttpTestServer:
         Each response is used once, in declaration order, unless ``repeat``. ``payload`` is
         sent as JSON; ``delay`` waits before answering (longer than the client timeout, it
         never answers). ``body`` is sent as it is, instead of ``payload``, with the JSON
-        content type unless ``headers`` names another.
+        content type unless ``headers`` names another. A ``payload`` sets its own content
+        type, so ``headers`` may not.
         """
         if payload is not None and body is not None:
             raise ValueError("a response takes a payload or a body, not both")
+        if payload is not None and any(h.lower() == "content-type" for h in headers or ()):
+            raise ValueError("a payload is sent as JSON: use body to name a content type")
         self._routes.append(_Route(method, pattern, status, payload, delay, repeat, body, headers))
 
     get = functools.partialmethod(_declare, "GET")
@@ -188,7 +192,8 @@ class HttpTestServer:
         await asyncio.sleep(route.delay)
         if route.body is not None:
             body = route.body.encode() if isinstance(route.body, str) else route.body
-            headers = {"Content-Type": "application/json", **(route.headers or {})}
+            headers = CIMultiDict({"Content-Type": "application/json"})
+            headers.update(route.headers or {})
             return web.Response(status=route.status, body=body, headers=headers)
         if route.payload is None:
             return web.Response(status=route.status, headers=route.headers)

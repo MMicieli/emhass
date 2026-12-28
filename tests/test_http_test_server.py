@@ -45,7 +45,7 @@ class TestResponses(unittest.IsolatedAsyncioTestCase):
         module = consumer()
         async with HttpTestServer(http=("plain.test",)) as server:
             server.get("http://plain.test/raw", body=b"[[not json")
-            server.get("http://plain.test/typed", body="a", headers={"Content-Type": "text/plain"})
+            server.get("http://plain.test/typed", body="a", headers={"content-type": "text/plain"})
             server.get("http://plain.test/moved", status=307, headers={"Location": "/raw2"})
             with server.intercept(module):
                 async with module.aiohttp.ClientSession() as session:
@@ -64,6 +64,8 @@ class TestResponses(unittest.IsolatedAsyncioTestCase):
         server = HttpTestServer(http=("plain.test",))
         with self.assertRaises(ValueError):
             server.get("http://plain.test/", payload={}, body=b"")
+        with self.assertRaises(ValueError):
+            server.get("http://plain.test/", payload={}, headers={"content-type": "a/b"})
 
     async def test_https_is_verified_against_the_test_ca(self):
         module = consumer()
