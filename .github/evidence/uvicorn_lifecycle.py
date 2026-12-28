@@ -7,6 +7,12 @@ Runs the repository's own ``gunicorn.conf.py`` with ``uvicorn.workers.UvicornWor
 start-up, forwarded-header trust, WebSocket handshakes, SIGHUP reload, worker termination and
 respawn, the max_requests restart (#698) and a SIGTERM shutdown. Every outcome is recorded as PASS
 or FAIL, with the observed values, in ``results.json``. Nothing is skipped silently.
+
+Limits: EMHASS has no WebSocket route, so the WebSocket checks exercise the handshake gate only
+(``require_api_token_websocket``), not a real WebSocket conversation. There is no ``tini`` as
+PID 1 and no Home Assistant Supervisor, so ingress is exercised from loopback, a peer that must be
+refused. The trust-control check starts a server that trusts every forwarder, to show that the
+spoof used by the forwarded-header checks is detectable when trust is wrong.
 """
 
 from __future__ import annotations
@@ -74,7 +80,9 @@ async def ws_handshake(port, headers=None):
 
 
 class Server:
-    def __init__(self, label: str, extra_env: dict | None = None):
+    def __init__(
+        self, label: str, extra_env: dict | None = None, extra_args: list[str] | None = None
+    ):
         self.label = label
         self.data = pathlib.Path(tempfile.mkdtemp(prefix="emhass-data-"))
         for name in ("long_train_data.pkl", "opt_res_latest.csv"):  # what the container copies
@@ -103,6 +111,7 @@ class Server:
                 "gunicorn.conf.py",
                 "-k",
                 "uvicorn.workers.UvicornWorker",
+                *(extra_args or []),
             ],
             cwd=REPO,
             env=env,
@@ -336,6 +345,39 @@ def check_max_requests() -> None:
             server.proc.kill()
 
 
+def check_trust_control() -> None:
+    """Negative control: with every forwarder trusted the same spoof must get through.
+
+    gunicorn applies command-line settings after the config file, so ``--forwarded-allow-ips '*'``
+    overrides the shipped empty list. If this check fails, the 403 results above prove nothing.
+    """
+    server = Server("trust-control", extra_args=["--forwarded-allow-ips", "*"])
+    try:
+        ready, _ = server.wait_ready()
+        record("trust control: server that trusts every forwarder starts", ready)
+        if not ready:
+            return
+        bearer = {"Authorization": f"Bearer {TOKEN}"}
+        plain = http_status(INGRESS_PORT, "/api/v1/last-run", bearer)
+        spoof = http_status(
+            INGRESS_PORT, "/api/v1/last-run", {**bearer, "X-Forwarded-For": SUPERVISOR}
+        )
+        record(
+            "trust control: without a forwarding header the loopback peer is still refused",
+            plain == 403,
+            f"expected 403, got {plain}",
+        )
+        record(
+            "trust control: the same spoof is accepted when forwarders are trusted",
+            spoof not in (None, 401, 403),
+            f"expected anything but 403, got {spoof}",
+        )
+        server.stop()
+    finally:
+        if server.proc.poll() is None:
+            server.proc.kill()
+
+
 def main() -> int:
     versions = {p: md.version(p) for p in ("uvicorn", "gunicorn", "websockets", "h11", "quart")}
     versions["python"] = sys.version.split()[0]
@@ -358,6 +400,7 @@ def main() -> int:
         if server.proc.poll() is None:
             server.proc.kill()
     check_max_requests()
+    check_trust_control()
     failed = [r for r in results if r["result"] == "FAIL"]
     (OUT / "results.json").write_text(
         json.dumps({"versions": versions, "results": results}, indent=2)
