@@ -25,14 +25,23 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { variant: current, flags: "" }
-          - { variant: sep2026, flags: "--exclude-newer 2026-09-01T00:00:00Z" }
-          - { variant: lowest, flags: "--resolution lowest-direct" }
+          - { variant: current, flags: "", constraints: "" }
+          # As of 1 September 2026. The project itself requires aiohttp>=3.14.5 (published 11 October),
+          # so only aiohttp is allowed past the cutoff.
+          - { variant: sep2026, flags: "--exclude-newer 2026-09-01T00:00:00Z --exclude-newer-package aiohttp=2026-12-28T00:00:00Z", constraints: "" }
+          # The real floors: skforecast 0.28.0 itself needs pandas>=2.3 and scikit-learn>=1.6.
+          # (--resolution lowest-direct is not used: it also lowers unpinned dependencies, e.g. jinja2 2.0.)
+          - { variant: floor, flags: "", constraints: '"numpy==2.0.*", "pandas==2.3.*", "scipy==1.15.*", "scikit-learn==1.6.*", "skforecast==0.28.0"' }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Resolve
         run: |
+          if [ -n '${{ matrix.constraints }}' ]; then
+            # workspace only, never committed: constrain the libraries to their floors
+            sed -i 's|^\[tool.uv\]$|[tool.uv]\nconstraint-dependencies = [${{ matrix.constraints }}]|' pyproject.toml
+            sed -n '/^\[tool.uv\]/,/^$/p' pyproject.toml
+          fi
           uv lock ${{ matrix.flags }}
           mkdir -p out
           cp uv.lock out/uv.lock
@@ -58,7 +67,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [sep2026, lowest]
+        variant: [sep2026, floor]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -96,9 +105,9 @@ jobs:
           - { variant: sep2026, target: oldpy312, lock: sep2026, py: "3.12.16" }
           - { variant: sep2026, target: curpy312, lock: current, py: "3.12.16" }
           - { variant: sep2026, target: curpy314, lock: current, py: "3.14.10" }
-          - { variant: lowest, target: oldpy312, lock: lowest, py: "3.12.16" }
-          - { variant: lowest, target: curpy312, lock: current, py: "3.12.16" }
-          - { variant: lowest, target: curpy314, lock: current, py: "3.14.10" }
+          - { variant: floor, target: oldpy312, lock: floor, py: "3.12.16" }
+          - { variant: floor, target: curpy312, lock: current, py: "3.12.16" }
+          - { variant: floor, target: curpy314, lock: current, py: "3.14.10" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -149,7 +158,7 @@ jobs:
               _, variant, target = tag.split("-")
               by[(variant, target)] = json.load(open(f))
           lines, verdicts, invalid = [], {}, False
-          for variant in ("sep2026", "lowest"):
+          for variant in ("sep2026", "floor"):
               ctl, base, cand = (by.get((variant, t)) for t in ("oldpy312", "curpy312", "curpy314"))
               if not (ctl and base and cand):
                   lines.append(f"## {variant}: MISSING runs {[t for t in ('oldpy312','curpy312','curpy314') if not by.get((variant, t))]}")
@@ -196,6 +205,9 @@ jobs:
           retention-days: 30
 
   docker-inventory:
+    # Disabled on this push: it already succeeded (AMD64 and ARM64) in run 52245031223 of the previous
+    # commit on this branch family, whose artifacts hold the result. Not repeated.
+    if: ${{ false }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
