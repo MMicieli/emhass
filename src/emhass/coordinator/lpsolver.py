@@ -288,10 +288,10 @@ def _factor(M: np.ndarray, ne: _NormalEquations) -> Callable[[np.ndarray], np.nd
     return solve
 
 
-def _full(vU: np.ndarray, U: np.ndarray) -> np.ndarray:
-    """`vU`, one value per bounded variable, spread over all variables."""
-    out = np.zeros(U.size)
-    out[U] = vU
+def _full(values: np.ndarray, bounded: np.ndarray) -> np.ndarray:
+    """`values`, one value per bounded variable, spread over all variables."""
+    out = np.zeros(bounded.size)
+    out[bounded] = values
     return out
 
 
@@ -301,16 +301,16 @@ def _step_length(v: np.ndarray, dv: np.ndarray) -> float:
     return min(1.0, float(np.min(-v[neg] / dv[neg]))) if neg.any() else 1.0
 
 
-def _factor_or_pinv(M: np.ndarray, ne: _NormalEquations) -> Callable[[np.ndarray], np.ndarray]:
+def _factor_or_pinv(mat: np.ndarray, ne: _NormalEquations) -> Callable[[np.ndarray], np.ndarray]:
     """`_factor`, falling back to a pseudo-inverse if the factorisation fails."""
     try:
         # One factorisation per step, reused by predictor and corrector.
         # numpy has no triangular solve, so the Cholesky factor is
         # inverted once (m^3/3) - four general solves cost ~4x that.
-        return _factor(M, ne)
+        return _factor(mat, ne)
     except np.linalg.LinAlgError:
-        Mi = np.linalg.pinv(M)
-        return lambda r: Mi @ r
+        pseudo_inv = np.linalg.pinv(mat)
+        return lambda r: pseudo_inv @ r
 
 
 def _predictor_corrector(
@@ -318,48 +318,48 @@ def _predictor_corrector(
     point: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
     residuals: tuple[np.ndarray, np.ndarray, np.ndarray],
     mu: float,
-    U: np.ndarray,
+    bounded: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """One Mehrotra step from `point` (x, w, y, z, s), given its residuals
-    (rb, rc, ru) and complementarity `mu`; `U` marks the bounded variables."""
+    (rb, rc, ru) and complementarity `mu`; `bounded` marks the bounded variables."""
     x, w, y, z, s = point
     rb, rc, ru = residuals
     n = x.size
-    dinv_raw = z / x + _full(s / w, U)
-    D = 1.0 / dinv_raw
-    M = ne.matrix(D)
-    # _factor regularises M in place, by a multiple of its LARGEST
-    # diagonal. Late in the solve D spans ~1e12, and that shift swamps
+    dinv_raw = z / x + _full(s / w, bounded)
+    diag = 1.0 / dinv_raw
+    mat = ne.matrix(diag)
+    # _factor regularises mat in place, by a multiple of its LARGEST
+    # diagonal. Late in the solve diag spans ~1e12, and that shift swamps
     # the rows with small diagonals: the steps stop satisfying A dx = rb,
     # the primal residual grows back and the solve stalls a hair short of
-    # tolerance. Refining against the unregularised M removes it.
-    M_exact = M.copy()
-    solve = _factor_or_pinv(M, ne)
+    # tolerance. Refining against the unregularised mat removes it.
+    exact = mat.copy()
+    solve = _factor_or_pinv(mat, ne)
 
     def direction(
         rxz: np.ndarray, rws: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        rhat = rc - rxz / x + _full((rws - s * ru) / w, U)
-        r_dy = rb + ne.Ax(D * rhat)
+        rhat = rc - rxz / x + _full((rws - s * ru) / w, bounded)
+        r_dy = rb + ne.Ax(diag * rhat)
         dy = solve(r_dy)
         for _ in range(2):  # iterative refinement
-            dy = dy + solve(r_dy - M_exact @ dy)
-        dx = D * (ne.ATy(dy) - rhat)
+            dy = dy + solve(r_dy - exact @ dy)
+        dx = diag * (ne.ATy(dy) - rhat)
         dz = (rxz - z * dx) / x
-        dw = ru - dx[U]
+        dw = ru - dx[bounded]
         ds = (rws - s * dw) / w
         return dx, dy, dz, dw, ds
 
     # predictor
     dx, dy, dz, dw, ds = direction(-x * z, -w * s)
-    ap = min(_step_length(x, dx), _step_length(w, dw) if U.any() else 1.0)
-    ad = min(_step_length(z, dz), _step_length(s, ds) if U.any() else 1.0)
-    mu_aff = ((x + ap * dx) @ (z + ad * dz) + (w + ap * dw) @ (s + ad * ds)) / (n + U.sum())
+    ap = min(_step_length(x, dx), _step_length(w, dw) if bounded.any() else 1.0)
+    ad = min(_step_length(z, dz), _step_length(s, ds) if bounded.any() else 1.0)
+    mu_aff = ((x + ap * dx) @ (z + ad * dz) + (w + ap * dw) @ (s + ad * ds)) / (n + bounded.sum())
     sigma = (mu_aff / mu) ** 3
     # corrector
     dx, dy, dz, dw, ds = direction(sigma * mu - x * z - dx * dz, sigma * mu - w * s - dw * ds)
-    ap = 0.995 * min(_step_length(x, dx), _step_length(w, dw) if U.any() else 1.0)
-    ad = 0.995 * min(_step_length(z, dz), _step_length(s, ds) if U.any() else 1.0)
+    ap = 0.995 * min(_step_length(x, dx), _step_length(w, dw) if bounded.any() else 1.0)
+    ad = 0.995 * min(_step_length(z, dz), _step_length(s, ds) if bounded.any() else 1.0)
     x = x + ap * dx
     w = w + ap * dw
     y = y + ad * dy
