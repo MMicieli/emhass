@@ -1155,7 +1155,15 @@ def compile_heat_topology(topology: dict) -> dict:
                     "max_supply": float(cc_block.get("max_supply", 18.0)),
                 }
             elif "supply_temperature" in src:
-                source_block["supply_temperature"] = float(src["supply_temperature"])
+                raw_supply = src["supply_temperature"]
+                if isinstance(raw_supply, list | tuple):
+                    # A per-timestep profile (#1327), priced by resolve_thermal_battery_cop.
+                    supply_path = f"heat_topology.sources[{src['id']}].supply_temperature"
+                    source_block["supply_temperature"] = _numeric_series(raw_supply, supply_path)
+                    if not source_block["supply_temperature"]:
+                        raise ValueError(f"{supply_path} must not be an empty list")
+                else:
+                    source_block["supply_temperature"] = float(raw_supply)
             else:
                 raise ValueError(
                     f"heat_topology.sources[{src['id']}] (type=heatpump) requires "
@@ -1226,9 +1234,8 @@ def compile_heat_topology(topology: dict) -> dict:
                 for v in (storage_max if isinstance(storage_max, list) else [storage_max])
                 if isinstance(v, int | float)
             ]
-            already_capped = bool(storage_max_values) and max(storage_max_values) <= float(
-                source_block.get("supply_temperature", float("inf"))
-            )
+            supply_peak = float(np.max(source_block.get("supply_temperature", float("inf"))))
+            already_capped = bool(storage_max_values) and max(storage_max_values) <= supply_peak
             if (
                 "supply_temperature" in source_block
                 and source_block.get("sense", "heat") != "cool"
@@ -1242,7 +1249,7 @@ def compile_heat_topology(topology: dict) -> dict:
                     "Set max_supply_temperature to cap the tank at the supply "
                     "temperature.",
                     src["id"],
-                    float(source_block["supply_temperature"]),
+                    supply_peak,
                 )
         # Optional per-source thermal-output ceiling (W): caps cop * p_deferrable
         # so a high COP (e.g. a small mild-weather Carnot lift) cannot make the
@@ -2435,6 +2442,33 @@ def _align_runtime_forecast_mapping(
     forecast_data_df["value"] = forecast_data_df["value"].ffill().bfill()
     forecast_data_df = forecast_data_df.reindex(target_dates)
     return forecast_data_df["value"].tolist()
+
+
+def _align_sensor_prices(
+    prices: dict, forecast_dates: list[str], optimization_time_step: int
+) -> list[float]:
+    """Align the price list of a sensor onto the forecast grid, weighted by duration.
+
+    Each price holds until the next start. A step takes the average of the minutes it covers,
+    so a 20-minute step over 15-minute prices counts each price for the time it applies. When
+    the prices divide the step evenly this equals the mean of the samples.
+    shortcut: minute resolution, so a start that is not on a whole minute is rounded down.
+    """
+    series = pd.Series(
+        list(prices.values()), index=pd.to_datetime(list(prices), format="ISO8601", utc=True)
+    )
+    # sort on the original start first, so the latest price wins when two share a minute
+    series = series.sort_index()
+    series.index = series.index.floor("min")
+    series = series[~series.index.duplicated(keep="last")]
+    dates = pd.to_datetime(forecast_dates, utc=True)
+    # a number of minutes, or the Timedelta that get_yaml_parse makes of it
+    step = pd.to_timedelta(optimization_time_step, "minutes")
+    step_minutes = int(step / pd.Timedelta(minutes=1))
+    minutes = pd.date_range(dates[0], dates[-1] + step, freq="1min", inclusive="left")
+    held = series.reindex(series.index.union(minutes)).ffill().bfill().reindex(minutes)
+    per_step = held.groupby(np.arange(len(minutes)) // step_minutes).mean()
+    return per_step.round(10).tolist()[: len(dates)]
 
 
 def _validate_and_align_external_pv_pair(
@@ -6140,6 +6174,8 @@ def compute_forecast_metrics(
     used; any leading warm-up NaNs are excluded. The guards mirror the degenerate
     cases the metrics can hit: r2_score requires at least 2 samples, MAE/RMSE
     require at least 1, and MAPE excludes zero actuals to avoid division by zero.
+    The mean bias error (MBE) is the mean of ``predicted - actual``: it keeps the
+    sign of the errors, so a negative value means the forecast is too low on average.
 
     :param actual: The realised values.
     :type actual: pd.Series | np.ndarray
@@ -6147,7 +6183,7 @@ def compute_forecast_metrics(
     :type predicted: pd.Series | np.ndarray
     :param logger: Optional logger for the degenerate-case warning.
     :type logger: logging.Logger, optional
-    :return: A dict with keys mae, rmse, r2, mape, n_samples.
+    :return: A dict with keys mae, rmse, mbe, r2, mape, n_samples.
     :rtype: dict
     """
     actual_values = pd.Series(np.asarray(actual, dtype=float))
@@ -6165,12 +6201,14 @@ def compute_forecast_metrics(
         return {
             "mae": float("nan"),
             "rmse": float("nan"),
+            "mbe": float("nan"),
             "r2": float("nan"),
             "mape": float("nan"),
             "n_samples": 0,
         }
     mae = float(mean_absolute_error(actual_valid, predicted_valid))
     rmse = float(np.sqrt(mean_squared_error(actual_valid, predicted_valid)))
+    mbe = float((predicted_valid - actual_valid).mean())
     # r2_score is undefined for a single sample (variance == 0)
     r2 = float(r2_score(actual_valid, predicted_valid)) if n_valid_samples > 1 else float("nan")
     # MAPE: exclude zero actuals to avoid division by zero
@@ -6190,6 +6228,7 @@ def compute_forecast_metrics(
     return {
         "mae": mae,
         "rmse": rmse,
+        "mbe": mbe,
         "r2": r2,
         "mape": mape,
         "n_samples": n_valid_samples,
@@ -9466,20 +9505,21 @@ def _copy_owner_and_mode(path: str, tmp: str) -> None:
         pass
 
 
-async def replace_file(path, content: str | bytes) -> None:
+async def replace_file(path, content: str | bytes, mtime_ns: int | None = None) -> None:
     """Write ``content`` to ``path`` through a temporary file and os.replace, so a
     reader running at the same time sees the old file or the new one, never a
-    partly written one."""
+    partly written one. ``mtime_ns``, when given, is the file's write time, set
+    before the file is put in place."""
     # The private folder of a shared layout (state_files): never through a link
     if state_files.writes_without_following(path):
         data = content if isinstance(content, bytes) else content.encode("utf-8")
-        await asyncio.to_thread(state_files.replace_whole_sync, path, data)
+        await asyncio.to_thread(state_files.replace_whole_sync, path, data, mtime_ns=mtime_ns)
         return
     # Outside the private folder (config.json, say): through the opened folder, never
     # landing in the private folder whatever is swapped meanwhile (state_files)
     if state_files.guards_outside_writes(path):
         data = content if isinstance(content, bytes) else content.encode("utf-8")
-        await asyncio.to_thread(state_files.replace_outside_private, path, data)
+        await asyncio.to_thread(state_files.replace_outside_private, path, data, mtime_ns=mtime_ns)
         return
     # Replace what a symlink points to, not the link itself; never into the private
     # folder from outside it (state_files; on paths where there are no folder descriptors)
@@ -9491,6 +9531,8 @@ async def replace_file(path, content: str | bytes) -> None:
         async with aiofiles.open(tmp, "wb" if isinstance(content, bytes) else "w") as f:
             await f.write(content)
         _copy_owner_and_mode(path, tmp)
+        if mtime_ns is not None:
+            os.utime(tmp, ns=(mtime_ns, mtime_ns))
         # On Windows a file that another handle has open cannot be replaced until it is
         # closed. Readers hold it for milliseconds, so retry briefly there.
         for attempt in range(REPLACE_FILE_RETRIES + 1):
