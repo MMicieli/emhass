@@ -1,0 +1,113 @@
+[2026-12-28 06:05:38 +0000] [2438] [INFO] Starting gunicorn 27.0.1
+[2026-12-28 06:05:38 +0000] [2438] [INFO] Listening at: http://127.0.0.1:15000,http://0.0.0.0:18099 (2438)
+[2026-12-28 06:05:38 +0000] [2438] [INFO] Using worker: uvicorn.workers.UvicornWorker
+[2026-12-28 06:05:38 +0000] [2438] [INFO] EMHASS server is ready with 1 workers
+[2026-12-28 06:05:38 +0000] [2449] [INFO] Booting worker with pid: 2449
+[2026-12-28 06:05:38 +0000] [2449] [INFO] Started server process [2449]
+[2026-12-28 06:05:38 +0000] [2449] [INFO] Waiting for application startup.
+[2026-12-28 06:05:38,921] INFO in api_auth: API access control is on (a configured token); Home Assistant ingress is served on port 18099
+[2026-12-28 06:05:38,922] INFO in browser_guard: Frames: only EMHASS's own origin may show EMHASS in a frame (see EMHASS_FRAME_ANCESTORS).
+[2026-12-28 06:05:38,923] INFO in utils: config.json does not exist, or has not been passed. config parameters may default to config_defaults.json
+[2026-12-28 06:05:38,923] INFO in utils: you may like to generate the config.json file on the configuration page
+[2026-12-28 06:05:38,926] WARNING in utils: Some secret parameters values are still matching their defaults
+[2026-12-28 06:05:38,930] INFO in web_server: Launching the emhass webserver at: http://127.0.0.1:15000
+[2026-12-28 06:05:38,930] INFO in web_server: Home Assistant data fetch will be performed using url: https://homeassistant.invalid:8123/
+[2026-12-28 06:05:38,930] INFO in web_server: The data path is: /tmp/emhass-data-ycti2nra
+[2026-12-28 06:05:38,930] INFO in web_server: The config path is: /share/config.json
+[2026-12-28 06:05:38,930] INFO in web_server: The logging is: INFO
+[2026-12-28 06:05:38,930] INFO in web_server: Using core emhass version: 0.21.0
+[2026-12-28 06:05:38,930] INFO in web_server: WebSocket, InfluxDB and VictoriaMetrics modes disabled - using REST API for data retrieval
+[2026-12-28 06:05:38,930] INFO in web_server: Initialization complete
+[2026-12-28 06:05:38,930] INFO in web_server: Full initialization completed
+[2026-12-28 06:05:38 +0000] [2438] [INFO] Control socket listening at /run/user/1001/gunicorn.ctl
+[2026-12-28 06:05:38 +0000] [2449] [INFO] Application startup complete.
+[2026-12-28 06:05:39 +0000] [2449] [INFO] 127.0.0.1:53548 - "WebSocket /api/v1/last-run" 403
+[2026-12-28 06:05:39 +0000] [2449] [INFO] connection rejected (403 Forbidden)
+[2026-12-28 06:05:39 +0000] [2449] [INFO] 127.0.0.1:34704 - "WebSocket /api/v1/last-run" 401
+[2026-12-28 06:05:39 +0000] [2449] [INFO] connection rejected (401 Unauthorized)
+[2026-12-28 06:05:39 +0000] [2449] [INFO] 127.0.0.1:34714 - "WebSocket /api/v1/last-run" 400
+[2026-12-28 06:05:39 +0000] [2449] [INFO] connection rejected (400 Bad Request)
+[2026-12-28 06:05:39 +0000] [2438] [INFO] Handling signal: hup
+[2026-12-28 06:05:39 +0000] [2438] [INFO] Hang up: Master
+[2026-12-28 06:05:39 +0000] [2457] [INFO] Booting worker with pid: 2457
+[2026-12-28 06:05:39 +0000] [2438] [INFO] Control socket listening at /run/user/1001/gunicorn.ctl
+[2026-12-28 06:05:39 +0000] [2457] [INFO] Started server process [2457]
+[2026-12-28 06:05:39 +0000] [2457] [INFO] Waiting for application startup.
+[2026-12-28 06:05:39,283] INFO in api_auth: API access control is on (a configured token); Home Assistant ingress is served on port 18099
+[2026-12-28 06:05:39,284] INFO in browser_guard: Frames: only EMHASS's own origin may show EMHASS in a frame (see EMHASS_FRAME_ANCESTORS).
+[2026-12-28 06:05:39,285] INFO in utils: config.json does not exist, or has not been passed. config parameters may default to config_defaults.json
+[2026-12-28 06:05:39,285] INFO in utils: you may like to generate the config.json file on the configuration page
+[2026-12-28 06:05:39,289] WARNING in utils: Some secret parameters values are still matching their defaults
+[2026-12-28 06:05:39,293] INFO in web_server: Launching the emhass webserver at: http://127.0.0.1:15000
+[2026-12-28 06:05:39,293] INFO in web_server: Home Assistant data fetch will be performed using url: https://homeassistant.invalid:8123/
+[2026-12-28 06:05:39,293] INFO in web_server: The data path is: /tmp/emhass-data-ycti2nra
+[2026-12-28 06:05:39,293] INFO in web_server: The config path is: /share/config.json
+[2026-12-28 06:05:39,293] INFO in web_server: The logging is: INFO
+[2026-12-28 06:05:39,293] INFO in web_server: Using core emhass version: 0.21.0
+[2026-12-28 06:05:39,293] INFO in web_server: WebSocket, InfluxDB and VictoriaMetrics modes disabled - using REST API for data retrieval
+[2026-12-28 06:05:39,293] INFO in web_server: Initialization complete
+[2026-12-28 06:05:39,293] INFO in web_server: Full initialization completed
+[2026-12-28 06:05:39 +0000] [2457] [INFO] Application startup complete.
+[2026-12-28 06:05:39 +0000] [2449] [INFO] Shutting down
+[2026-12-28 06:05:39 +0000] [2449] [INFO] Waiting for application shutdown.
+[2026-12-28 06:05:39,467] INFO in web_server: No WebSocket connection to close
+[2026-12-28 06:05:39,467] INFO in web_server: Quart shutdown complete
+[2026-12-28 06:05:39 +0000] [2449] [INFO] Application shutdown complete.
+[2026-12-28 06:05:39 +0000] [2449] [INFO] Finished server process [2449]
+[2026-12-28 06:05:39 +0000] [2438] [INFO] Worker (pid:2449) was sent SIGTERM!
+[2026-12-28 06:05:40 +0000] [2457] [INFO] Shutting down
+[2026-12-28 06:05:40 +0000] [2457] [INFO] Waiting for application shutdown.
+[2026-12-28 06:05:40,404] INFO in web_server: No WebSocket connection to close
+[2026-12-28 06:05:40,405] INFO in web_server: Quart shutdown complete
+[2026-12-28 06:05:40 +0000] [2457] [INFO] Application shutdown complete.
+[2026-12-28 06:05:40 +0000] [2457] [INFO] Finished server process [2457]
+[2026-12-28 06:05:40 +0000] [2438] [INFO] Worker (pid:2457) was sent SIGTERM!
+[2026-12-28 06:05:40 +0000] [2464] [INFO] Booting worker with pid: 2464
+[2026-12-28 06:05:40 +0000] [2438] [INFO] Control socket listening at /run/user/1001/gunicorn.ctl
+[2026-12-28 06:05:40 +0000] [2464] [INFO] Started server process [2464]
+[2026-12-28 06:05:40 +0000] [2464] [INFO] Waiting for application startup.
+[2026-12-28 06:05:40,432] INFO in api_auth: API access control is on (a configured token); Home Assistant ingress is served on port 18099
+[2026-12-28 06:05:40,433] INFO in browser_guard: Frames: only EMHASS's own origin may show EMHASS in a frame (see EMHASS_FRAME_ANCESTORS).
+[2026-12-28 06:05:40,434] INFO in utils: config.json does not exist, or has not been passed. config parameters may default to config_defaults.json
+[2026-12-28 06:05:40,434] INFO in utils: you may like to generate the config.json file on the configuration page
+[2026-12-28 06:05:40,437] WARNING in utils: Some secret parameters values are still matching their defaults
+[2026-12-28 06:05:40,442] INFO in web_server: Launching the emhass webserver at: http://127.0.0.1:15000
+[2026-12-28 06:05:40,442] INFO in web_server: Home Assistant data fetch will be performed using url: https://homeassistant.invalid:8123/
+[2026-12-28 06:05:40,442] INFO in web_server: The data path is: /tmp/emhass-data-ycti2nra
+[2026-12-28 06:05:40,442] INFO in web_server: The config path is: /share/config.json
+[2026-12-28 06:05:40,443] INFO in web_server: The logging is: INFO
+[2026-12-28 06:05:40,443] INFO in web_server: Using core emhass version: 0.21.0
+[2026-12-28 06:05:40,443] INFO in web_server: WebSocket, InfluxDB and VictoriaMetrics modes disabled - using REST API for data retrieval
+[2026-12-28 06:05:40,443] INFO in web_server: Initialization complete
+[2026-12-28 06:05:40,443] INFO in web_server: Full initialization completed
+[2026-12-28 06:05:40 +0000] [2464] [INFO] Application startup complete.
+[2026-12-28 06:05:41 +0000] [2438] [ERROR] Worker (pid:2464) was sent SIGKILL! Perhaps out of memory?
+[2026-12-28 06:05:41 +0000] [2470] [INFO] Booting worker with pid: 2470
+[2026-12-28 06:05:41 +0000] [2438] [INFO] Control socket listening at /run/user/1001/gunicorn.ctl
+[2026-12-28 06:05:41 +0000] [2470] [INFO] Started server process [2470]
+[2026-12-28 06:05:41 +0000] [2470] [INFO] Waiting for application startup.
+[2026-12-28 06:05:41,337] INFO in api_auth: API access control is on (a configured token); Home Assistant ingress is served on port 18099
+[2026-12-28 06:05:41,338] INFO in browser_guard: Frames: only EMHASS's own origin may show EMHASS in a frame (see EMHASS_FRAME_ANCESTORS).
+[2026-12-28 06:05:41,339] INFO in utils: config.json does not exist, or has not been passed. config parameters may default to config_defaults.json
+[2026-12-28 06:05:41,339] INFO in utils: you may like to generate the config.json file on the configuration page
+[2026-12-28 06:05:41,343] WARNING in utils: Some secret parameters values are still matching their defaults
+[2026-12-28 06:05:41,347] INFO in web_server: Launching the emhass webserver at: http://127.0.0.1:15000
+[2026-12-28 06:05:41,347] INFO in web_server: Home Assistant data fetch will be performed using url: https://homeassistant.invalid:8123/
+[2026-12-28 06:05:41,347] INFO in web_server: The data path is: /tmp/emhass-data-ycti2nra
+[2026-12-28 06:05:41,347] INFO in web_server: The config path is: /share/config.json
+[2026-12-28 06:05:41,347] INFO in web_server: The logging is: INFO
+[2026-12-28 06:05:41,347] INFO in web_server: Using core emhass version: 0.21.0
+[2026-12-28 06:05:41,347] INFO in web_server: WebSocket, InfluxDB and VictoriaMetrics modes disabled - using REST API for data retrieval
+[2026-12-28 06:05:41,347] INFO in web_server: Initialization complete
+[2026-12-28 06:05:41,348] INFO in web_server: Full initialization completed
+[2026-12-28 06:05:41 +0000] [2470] [INFO] Application startup complete.
+[2026-12-28 06:05:42 +0000] [2438] [INFO] Handling signal: term
+[2026-12-28 06:05:42 +0000] [2470] [INFO] Shutting down
+[2026-12-28 06:05:42 +0000] [2470] [INFO] Waiting for application shutdown.
+[2026-12-28 06:05:42,460] INFO in web_server: No WebSocket connection to close
+[2026-12-28 06:05:42,460] INFO in web_server: Quart shutdown complete
+[2026-12-28 06:05:42 +0000] [2470] [INFO] Application shutdown complete.
+[2026-12-28 06:05:42 +0000] [2470] [INFO] Finished server process [2470]
+[2026-12-28 06:05:42 +0000] [2438] [INFO] Worker (pid:2470) was sent SIGTERM!
+[2026-12-28 06:05:42 +0000] [2438] [INFO] Shutting down: Master
+[2026-12-28 06:05:42 +0000] [2438] [INFO] EMHASS server is shutting down

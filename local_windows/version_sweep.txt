@@ -1,0 +1,21 @@
+﻿
+uvicorn candidate_tests                                                    original_tests                                                    
+------- ---------------                                                    --------------                                                    
+0.30.6  30 passed, 2 skipped, 105 deselected, 143 subtests passed in 4.00s 30 passed, 2 skipped, 105 deselected, 143 subtests passed in 2.85s
+0.31.1  30 passed, 2 skipped, 105 deselected, 143 subtests passed in 2.69s 30 passed, 2 skipped, 105 deselected, 143 subtests passed in 2.69s
+0.32.1  30 passed, 2 skipped, 105 deselected, 143 subtests passed in 2.69s 30 passed, 2 skipped, 105 deselected, 143 subtests passed in 2.68s
+0.33.0  30 passed, 2 skipped, 105 deselected, 143 subtests passed in 2.65s 30 passed, 2 skipped, 105 deselected, 143 subtests passed in 2.69s
+0.34.0  30 passed, 2 skipped, 105 deselected, 143 subtests passed in 2.69s 30 passed, 2 skipped, 105 deselected, 143 subtests passed in 2.69s
+0.34.3  30 passed, 2 skipped, 105 deselected, 143 subtests passed in 2.71s 30 passed, 2 skipped, 105 deselected, 143 subtests passed in 2.69s
+0.35.0  30 passed, 2 skipped, 105 deselected, 143 subtests passed in 2.68s 30 passed, 2 skipped, 105 deselected, 143 subtests passed in 2.69s
+0.36.1  30 passed, 2 skipped, 105 deselected, 143 subtests passed in 2.71s 30 passed, 2 skipped, 105 deselected, 143 subtests passed in 2.68s
+0.38.0  30 passed, 2 skipped, 105 deselected, 143 subtests passed in 2.75s 30 passed, 2 skipped, 105 deselected, 143 subtests passed in 2.72s
+0.40.0  30 passed, 2 skipped, 105 deselected, 143 subtests passed in 2.69s 30 passed, 2 skipped, 105 deselected, 143 subtests passed in 2.70s
+0.44.0  30 passed, 2 skipped, 105 deselected, 143 subtests passed in 2.70s 30 passed, 2 skipped, 105 deselected, 143 subtests passed in 2.67s
+0.50.2  30 passed, 2 skipped, 105 deselected, 143 subtests passed in 2.69s 30 passed, 2 skipped, 105 deselected, 143 subtests passed in 2.74s
+0.54.0  30 passed, 2 skipped, 105 deselected, 143 subtests passed in 2.73s 30 passed, 2 skipped, 105 deselected, 143 subtests passed in 2.75s
+0.55.0  30 passed, 2 skipped, 105 deselected, 143 subtests passed in 2.68s 30 passed, 2 skipped, 105 deselected, 143 subtests passed in 2.76s
+0.58.0  30 passed, 2 skipped, 105 deselected, 143 subtests passed in 2.80s 30 passed, 2 skipped, 105 deselected, 143 subtests passed in 2.72s
+
+
+

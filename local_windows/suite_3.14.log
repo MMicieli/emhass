@@ -1,0 +1,44 @@
+=== versions
+3.14.7 uvicorn 0.58.0 numpy 2.5.5 cvxpy 1.10.0 aiohttp 3.14.5
+=== pytest start 2026-12-28T15:12:30
+tests/test_server_pins.py::test_thermal_reader_sends_to_the_confirmed_server
+tests/test_utils.py::TestUtils::test_thermal_influx_reader_refuses_a_redirect
+  <HOME>\emhass-1220-uvicorn\src\emhass\utils.py:6710: DeprecationWarning: BasicAuth is deprecated and will be removed in aiohttp 4.0; use aiohttp.encode_basic_auth() with headers={'Authorization': ...} instead
+    "auth": aiohttp.BasicAuth(user, password) if user else None,
+
+tests/test_security_hardening.py::TestDatabaseFlagReaders::test_a_ca_path_is_not_opened_on_the_event_loop
+tests/test_security_hardening.py::TestDatabaseFlagReaders::test_a_usable_ca_path_is_contacted_by_every_reader
+tests/test_security_hardening.py::TestDatabaseFlagReaders::test_a_usable_ca_path_is_contacted_by_every_reader
+tests/test_server_pins.py::test_thermal_reader_sends_to_the_confirmed_server
+tests/test_server_pins.py::test_thermal_reader_sends_to_the_confirmed_server
+tests/test_utils.py::TestUtils::test_thermal_influx_reader_refuses_a_redirect
+  <HOME>\emhass-1220-uvicorn\src\emhass\utils.py:6441: DeprecationWarning: The 'auth' parameter is deprecated and will be removed in v4; pass headers={'Authorization': aiohttp.encode_basic_auth(login, password)} instead
+    async with session.get(
+
+tests/test_sensor_price_forecast.py::TestSensorPriceAlignment::test_the_step_may_be_the_timedelta_the_configuration_parser_makes
+  <HOME>\emhass-1220-uvicorn\src\emhass\utils.py:2466: UserWarning: The 'unit' keyword is only used when the Timedelta input is an integer or float, not Timedelta. To specify the storage unit of the output use `td.as_unit(unit)`
+    step = pd.to_timedelta(optimization_time_step, "minutes")
+
+tests/test_shortened_first_step.py::test_report_keeps_the_exact_duration_of_a_very_short_first_step
+  <HOME>\emhass-1220-uvicorn\src\emhass\utils.py:6096: Pandas4Warning: Setting an item of incompatible dtype is deprecated and will raise an error in a future version of pandas. The existing dtype float64 cannot hold the value being set, so the result has dtype str. Cast the object to str before this operation to retain the current behavior.
+    table2["optim_status"] = optim_status
+
+tests/test_techno_economic.py::test_compute_battery_techno_economic_three_candidates_and_xss_escaping
+tests/test_techno_economic.py::test_cached_csv_history_provenance_and_validators
+tests/test_techno_economic.py::test_cached_csv_history_provenance_and_validators
+tests/test_techno_economic.py::test_cached_csv_history_provenance_and_validators
+tests/test_techno_economic.py::test_web_server_battery_techno_economic_action_route
+  <HOME>\emhass-1220-uvicorn\src\emhass\techno_economic.py:710: Pandas4Warning: DatetimeIndex.dayofyear is deprecated and will be removed in a future version. Use DatetimeIndex.day_of_year instead.
+    doy = idx.dayofyear.to_numpy(dtype=float)
+
+tests/test_techno_economic.py::test_compute_battery_techno_economic_three_candidates_and_xss_escaping
+tests/test_techno_economic.py::test_cached_csv_history_provenance_and_validators
+tests/test_techno_economic.py::test_cached_csv_history_provenance_and_validators
+tests/test_techno_economic.py::test_cached_csv_history_provenance_and_validators
+tests/test_techno_economic.py::test_web_server_battery_techno_economic_action_route
+  <HOME>\emhass-1220-uvicorn\src\emhass\techno_economic.py:736: Pandas4Warning: DatetimeIndex.dayofweek is deprecated and will be removed in a future version. Use DatetimeIndex.day_of_week instead.
+    weekend_boost = np.where(idx.dayofweek >= 5, 1.12, 1.0)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+13624 passed, 285 skipped, 90 xfailed, 15430 warnings, 4393 subtests passed in 3094.30s (0:51:34)
+=== pytest end 2026-12-28T16:04:09 exit 0

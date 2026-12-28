@@ -1,0 +1,147 @@
+{
+  "versions": {
+    "uvicorn": "0.58.0",
+    "gunicorn": "27.0.1",
+    "websockets": "17.4",
+    "h11": "0.16.0",
+    "quart": "0.22.0",
+    "python": "3.12.16"
+  },
+  "results": [
+    {
+      "check": "startup: /healthz answers and initialisation completes",
+      "result": "PASS",
+      "detail": "6.0s"
+    },
+    {
+      "check": "startup: no traceback or worker error in the log",
+      "result": "PASS",
+      "detail": "[]"
+    },
+    {
+      "check": "startup: exactly one worker",
+      "result": "PASS",
+      "detail": "workers=[2255]"
+    },
+    {
+      "check": "forwarded-header trust: ingress port, loopback peer, valid token, no forwarding header",
+      "result": "PASS",
+      "detail": "expected 403, got 403"
+    },
+    {
+      "check": "forwarded-header trust: ingress port, loopback peer posing as the Supervisor via X-Forwarded-For",
+      "result": "PASS",
+      "detail": "expected 403, got 403"
+    },
+    {
+      "check": "forwarded-header trust: ingress port, loopback peer, chained X-Forwarded-For + X-Real-IP + Forwarded",
+      "result": "PASS",
+      "detail": "expected 403, got 403"
+    },
+    {
+      "check": "forwarded-header trust: API port, no credentials, X-Forwarded-For names the Supervisor",
+      "result": "PASS",
+      "detail": "expected 401, got 401"
+    },
+    {
+      "check": "sanity: API port accepts the bearer token",
+      "result": "PASS",
+      "detail": "got 200"
+    },
+    {
+      "check": "forwarded-header trust: WebSocket on the ingress port posing as the Supervisor",
+      "result": "PASS",
+      "detail": "expected 403, got 403"
+    },
+    {
+      "check": "websocket: handshake without a token is refused",
+      "result": "PASS",
+      "detail": "expected 401, got 401"
+    },
+    {
+      "check": "websocket: handshake with the token is not refused for credentials",
+      "result": "PASS",
+      "detail": "got 400"
+    },
+    {
+      "check": "websocket: server healthy afterwards",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "check": "reload: SIGHUP replaces the worker and the server keeps answering",
+      "result": "PASS",
+      "detail": "workers [2255] -> [2262]"
+    },
+    {
+      "check": "reload: no traceback or worker error",
+      "result": "PASS",
+      "detail": "[]"
+    },
+    {
+      "check": "worker SIGTERM: the master respawns the worker and the server answers again",
+      "result": "PASS",
+      "detail": "worker [2262] -> [2270]"
+    },
+    {
+      "check": "worker SIGTERM: no unexpected traceback or worker error",
+      "result": "PASS",
+      "detail": "[]"
+    },
+    {
+      "check": "worker SIGKILL: the master respawns the worker and the server answers again",
+      "result": "PASS",
+      "detail": "worker [2270] -> [2279]"
+    },
+    {
+      "check": "worker SIGKILL: no unexpected traceback or worker error",
+      "result": "PASS",
+      "detail": "[]"
+    },
+    {
+      "check": "shutdown: SIGTERM exits with status 0",
+      "result": "PASS",
+      "detail": "exit=0 after 0.8s"
+    },
+    {
+      "check": "shutdown: finished well inside graceful_timeout (60 s)",
+      "result": "PASS",
+      "detail": "0.8s"
+    },
+    {
+      "check": "shutdown: handled the signal and ran the on_exit hook",
+      "result": "PASS",
+      "detail": "Handling signal: term"
+    },
+    {
+      "check": "shutdown: no traceback, SIGKILL or worker timeout",
+      "result": "PASS",
+      "detail": "[]"
+    },
+    {
+      "check": "max_requests (#698): server starts with MAX_REQUESTS=50",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "check": "max_requests (#698): the worker is replaced after the limit",
+      "result": "PASS",
+      "detail": "worker pids seen [2292, 2298, 2304]"
+    },
+    {
+      "check": "max_requests (#698): the server answers afterwards",
+      "result": "PASS",
+      "detail": "0 of 200 requests failed during restarts"
+    },
+    {
+      "check": "max_requests (#698): no SIGCHLD, timeout, traceback or AttributeError",
+      "result": "PASS",
+      "detail": "[]"
+    },
+    {
+      "check": "max_requests (#698): clean shutdown afterwards",
+      "result": "PASS",
+      "detail": "exit=0 after 0.7s"
+    }
+  ]
+}

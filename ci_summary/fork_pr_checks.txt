@@ -1,0 +1,57 @@
+﻿PR #139 (MMicieli/emhass) at 2026-12-28T16:48:55
+head preflight/chore-1220-relax-uvicorn-pin-7b6f8b0dc662 7b6f8b0dc6626b39836bfa055512dca95618d227
+files 4 +24/-5
+  Analyze (actions)                            COMPLETED  SUCCESS
+  Analyze (javascript-typescript)              COMPLETED  SUCCESS
+  Analyze (python)                             COMPLETED  SUCCESS
+  build (aarch64, linux/arm64, debian)         COMPLETED  SUCCESS
+  build (amd64, linux/amd64, debian)           COMPLETED  SUCCESS
+  build (macos-latest, 3.12)                   COMPLETED  CANCELLED
+  build (macos-latest, 3.14)                   COMPLETED  CANCELLED
+  build (ubuntu-latest)                        COMPLETED  SUCCESS
+  build (ubuntu-latest, 3.12)                  COMPLETED  SUCCESS
+  build (ubuntu-latest, 3.13)                  COMPLETED  SUCCESS
+  build (ubuntu-latest, 3.14)                  COMPLETED  SUCCESS
+  build (windows-latest, 3.12)                 COMPLETED  SUCCESS
+  build (windows-latest, 3.14)                 COMPLETED  SUCCESS
+  CodeQL                                       COMPLETED  SUCCESS
+  CodeRabbit                                   COMPLETED  SKIPPED
+  osv-scan (aarch64) / osv-scan                COMPLETED  SUCCESS
+  osv-scan (amd64) / osv-scan                  COMPLETED  SUCCESS
+  osv-scanner                                  COMPLETED  NEUTRAL
+  run                                          COMPLETED  SUCCESS
+  scan-pr                                      COMPLETED  SKIPPED
+  scan-pr / osv-scan                           COMPLETED  SUCCESS
+  Sourcery review                              COMPLETED  SUCCESS
+
+PR #140 (MMicieli/emhass) at 2026-12-28T16:48:56
+head preflight/evidence-1220-uvicorn-lifecycle-2ae90b51bf1c 24da2c7c9f942b714994d79475fae95f600eb951
+files 6 +496/-5
+  Analyze (actions)                            COMPLETED  SUCCESS
+  Analyze (javascript-typescript)              COMPLETED  SUCCESS
+  Analyze (python)                             COMPLETED  SUCCESS
+  build (aarch64, linux/arm64, debian)         COMPLETED  SUCCESS
+  build (amd64, linux/amd64, debian)           COMPLETED  SUCCESS
+  build (macos-latest, 3.12)                   IN_PROGRESS 
+  build (macos-latest, 3.14)                   COMPLETED  CANCELLED
+  build (ubuntu-latest)                        COMPLETED  SUCCESS
+  build (ubuntu-latest, 3.12)                  COMPLETED  SUCCESS
+  build (ubuntu-latest, 3.13)                  COMPLETED  SUCCESS
+  build (ubuntu-latest, 3.14)                  COMPLETED  SUCCESS
+  build (windows-latest, 3.12)                 IN_PROGRESS 
+  build (windows-latest, 3.14)                 IN_PROGRESS 
+  CodeQL                                       COMPLETED  SUCCESS
+  CodeRabbit                                   COMPLETED  SKIPPED
+  lifecycle (3.12, 0.30.6)                     COMPLETED  SUCCESS
+  lifecycle (3.12, 0.34.3)                     COMPLETED  SUCCESS
+  lifecycle (3.12, 0.55.0)                     COMPLETED  SUCCESS
+  lifecycle (3.12, 0.58.0)                     COMPLETED  SUCCESS
+  lifecycle (3.13, 0.58.0)                     COMPLETED  SUCCESS
+  lifecycle (3.14, 0.58.0)                     COMPLETED  SUCCESS
+  osv-scan (aarch64) / osv-scan                COMPLETED  SUCCESS
+  osv-scan (amd64) / osv-scan                  COMPLETED  SUCCESS
+  osv-scanner                                  COMPLETED  NEUTRAL
+  run                                          COMPLETED  SUCCESS
+  scan-pr / osv-scan                           COMPLETED  SUCCESS
+  Sourcery review                              COMPLETED  FAILURE
+

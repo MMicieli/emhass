@@ -1,0 +1,85 @@
+diff --git a/conda/meta.yaml b/conda/meta.yaml
+index 0f4044b4..0114de18 100644
+--- a/conda/meta.yaml
++++ b/conda/meta.yaml
+@@ -42,7 +42,7 @@ requirements:
+     - aiohttp >=3.14.5
+     - orjson
+     - websockets >=16.0
+-    - uvicorn==0.30.6
++    - uvicorn >=0.30.6
+     - influxdb >=5.3.1
+ 
+ test:
+diff --git a/pyproject.toml b/pyproject.toml
+index 36b741e0..f3fe7412 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -39,7 +39,7 @@ dependencies = [
+     "aiohttp>=3.14.5",
+     "orjson",
+     "websockets>=16.0",
+-    "uvicorn==0.30.6",
++    "uvicorn>=0.30.6",
+     "influxdb>=5.3.1",
+ ]
+ 
+diff --git a/tests/test_api_ingress.py b/tests/test_api_ingress.py
+index 201e1234..199880a1 100644
+--- a/tests/test_api_ingress.py
++++ b/tests/test_api_ingress.py
+@@ -5,6 +5,7 @@ They do not run Home Assistant: see docs/api_authentication.md for what is and i
+ a real Supervisor.
+ """
+ 
++import asyncio
+ import os
+ import pathlib
+ import runpy
+@@ -399,10 +400,25 @@ class TestServerConfigurationIsPinned(AuthSupportBase):
+         self.assertEqual(cfg.forwarded_allow_ips, [])
+         # uvicorn.workers.UvicornWorker passes exactly this to uvicorn.Config
+         loaded = Config(web_server.app, forwarded_allow_ips=cfg.forwarded_allow_ips)
++        self.assertEqual(loaded.forwarded_allow_ips, [])  # no default put in its place
+         loaded.load()
+         self.assertIsInstance(loaded.loaded_app, ProxyHeadersMiddleware)
+-        self.assertEqual(loaded.loaded_app.trusted_hosts, set())
+-        self.assertFalse(loaded.loaded_app.always_trust)
++        # Assert behaviour, not the middleware's internals, which differ between uvicorn releases:
++        # a peer that sends forwarded headers stays the peer, loopback and Supervisor included.
++        seen = {}
++
++        async def app(scope, receive, send):
++            seen.update(scope)
++
++        loaded.loaded_app.app = app
++        headers = [(b"x-forwarded-for", b"203.0.113.9"), (b"x-forwarded-proto", b"https")]
++        for peer in ("127.0.0.1", "::1", "172.30.32.2"):
++            with self.subTest(peer=peer):
++                seen.clear()
++                scope = {"type": "http", "scheme": "http", "client": (peer, 50000)}
++                asyncio.run(loaded.loaded_app(scope | {"headers": headers}, None, None))
++                self.assertEqual(seen["client"], (peer, 50000))
++                self.assertEqual(seen["scheme"], "http")
+ 
+ 
+ class TestIngressRelativeUrls(AuthSupportBase):
+diff --git a/tests/test_web_server.py b/tests/test_web_server.py
+index 5164ac0c..b5ede787 100644
+--- a/tests/test_web_server.py
++++ b/tests/test_web_server.py
+@@ -1625,10 +1625,13 @@ class TestNoRestartByRequestCount(unittest.TestCase):
+ 
+     def test_the_uvicorn_worker_gets_a_limit_it_never_reaches(self):
+         try:  # gunicorn cannot be imported on Windows
++            from gunicorn.arbiter import Arbiter  # noqa: F401
+             from gunicorn.config import Config
+-            from uvicorn.workers import UvicornWorker
+         except ImportError as exc:
+             self.skipTest(f"gunicorn is not importable here: {exc}")
++        # not part of the skip: the container starts with this worker class
++        from uvicorn.workers import UvicornWorker
++
+         with patch.dict(os.environ):
+             os.environ.pop("MAX_REQUESTS", None)
+             conf = runpy.run_path(str(GUNICORN_CONF))

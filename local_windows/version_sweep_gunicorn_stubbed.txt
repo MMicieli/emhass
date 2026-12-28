@@ -1,0 +1,13 @@
+﻿
+uvicorn candidate                                                                  original                                               
+------- ---------                                                                  --------                                               
+0.30.6  1 failed, 3 passed, 133 deselected, 2 warnings, 3 subtests passed in 3.09s 1 failed, 3 passed, 133 deselected, 2 warnings in 2.64s
+0.34.3  1 failed, 3 passed, 133 deselected, 2 warnings, 3 subtests passed in 2.60s 2 failed, 2 passed, 133 deselected, 2 warnings in 2.71s
+0.35.0  1 failed, 3 passed, 133 deselected, 2 warnings, 3 subtests passed in 2.67s 2 failed, 2 passed, 133 deselected, 2 warnings in 2.74s
+0.40.0  1 failed, 3 passed, 133 deselected, 2 warnings, 3 subtests passed in 2.72s 2 failed, 2 passed, 133 deselected, 2 warnings in 2.72s
+0.54.0  1 failed, 3 passed, 133 deselected, 3 subtests passed in 2.62s             2 failed, 2 passed, 133 deselected in 2.67s            
+0.55.0  1 failed, 3 passed, 133 deselected, 3 subtests passed in 2.69s             2 failed, 2 passed, 133 deselected in 2.63s            
+0.58.0  1 failed, 3 passed, 133 deselected, 3 subtests passed in 2.75s             2 failed, 2 passed, 133 deselected in 2.69s            
+
+
+
