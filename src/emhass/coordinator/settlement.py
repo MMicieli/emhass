@@ -49,6 +49,9 @@ SET = RESERVED_SET_PREFIX  # a set limit's members' total, beside the buses (mod
 PlanEntry = Column | tuple
 
 
+HOUSEHOLD_LOAD = "household load"
+
+
 def _tariff_cost(co: DWCoordinator, z: np.ndarray) -> np.ndarray:
     """Grid cost per slot at a meter flow z that is already final (no
     curtailment left to apply): the tariff plus any priced breach."""
@@ -408,18 +411,18 @@ def ledger(
     first_dev, _ = _device_shares(co_dark, plan_dark, keys)  # devices before PV
     total = bill_dark - bill_plan - sum(df.values())
     v_pv, v_dev = bill_dark - bill_thermo, sum(first_dev.values())
-    gain = {"household load": 0.0, "solar": 0.5 * (v_pv + (total - v_dev))}
+    gain = {HOUSEHOLD_LOAD: 0.0, "solar": 0.5 * (v_pv + (total - v_dev))}
     gain.update({k: 0.5 * (first_pv[k] + first_dev[k]) for k in keys})
-    df = {"household load": 0.0, "solar": 0.0, **df}
+    df = {HOUSEHOLD_LOAD: 0.0, "solar": 0.0, **df}
 
     # bills before: the baseline bill, split along 0 -> baseline
-    x_base = {"household load": fc.load, "solar": np.zeros_like(fc.solar)}
+    x_base = {HOUSEHOLD_LOAD: fc.load, "solar": np.zeros_like(fc.solar)}
     x_base.update({k: base[k][0] for k in keys})
     if co.cfg.has_tree:
         zero = {b: np.zeros(co.n) for b in _draws(co, nopv, {})}
         qb0 = _bus_prices(co, nopv, zero, _draws(co, nopv, p_base))
         q_of = {
-            "household load": qb0[AC],
+            HOUSEHOLD_LOAD: qb0[AC],
             "solar": qb0[AC],
             **{k: _price_of(co, qb0, k) for k in keys},
         }
