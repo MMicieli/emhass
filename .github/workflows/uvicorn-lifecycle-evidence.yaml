@@ -1,0 +1,49 @@
+# Preflight evidence for #1220 (Uvicorn modernisation). Fork-only, never merged or sent upstream.
+name: "Uvicorn lifecycle evidence (preflight)"
+
+on:
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+jobs:
+  lifecycle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { python: "3.12", uvicorn: "0.30.6" }
+          - { python: "3.12", uvicorn: "0.34.3" }
+          - { python: "3.12", uvicorn: "0.55.0" }
+          - { python: "3.12", uvicorn: "0.58.0" }
+          - { python: "3.13", uvicorn: "0.58.0" }
+          - { python: "3.14", uvicorn: "0.58.0" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Install EMHASS, then the Uvicorn version under test
+        run: |
+          uv sync --python "${{ matrix.python }}"
+          uv pip install --python .venv/bin/python "uvicorn==${{ matrix.uvicorn }}"
+          mkdir -p evidence_out
+          uv pip freeze --python .venv/bin/python > evidence_out/pip-freeze.txt
+
+      - name: Gunicorn lifecycle checks
+        env:
+          EVIDENCE_DIR: ${{ github.workspace }}/evidence_out
+        run: .venv/bin/python .github/evidence/uvicorn_lifecycle.py
+
+      - name: Keep the evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lifecycle-py${{ matrix.python }}-uvicorn${{ matrix.uvicorn }}
+          path: evidence_out/
+          retention-days: 30
