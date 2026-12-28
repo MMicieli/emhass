@@ -41,6 +41,30 @@ class TestResponses(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(server.requests[0], ("GET", "http://plain.test/a?x=1"))
 
+    async def test_a_body_and_headers_are_sent_as_declared(self):
+        module = consumer()
+        async with HttpTestServer(http=("plain.test",)) as server:
+            server.get("http://plain.test/raw", body=b"[[not json")
+            server.get("http://plain.test/typed", body="a", headers={"Content-Type": "text/plain"})
+            server.get("http://plain.test/moved", status=307, headers={"Location": "/raw2"})
+            with server.intercept(module):
+                async with module.aiohttp.ClientSession() as session:
+                    async with session.get("http://plain.test/raw") as raw:
+                        self.assertEqual(await raw.read(), b"[[not json")
+                        self.assertEqual(raw.content_type, "application/json")
+                    async with session.get("http://plain.test/typed") as typed:
+                        self.assertEqual(
+                            (typed.content_type, await typed.text()), ("text/plain", "a")
+                        )
+                    url = "http://plain.test/moved"
+                    async with session.get(url, allow_redirects=False) as moved:
+                        self.assertEqual((moved.status, moved.headers["Location"]), (307, "/raw2"))
+
+    async def test_a_response_cannot_take_a_payload_and_a_body(self):
+        server = HttpTestServer(http=("plain.test",))
+        with self.assertRaises(ValueError):
+            server.get("http://plain.test/", payload={}, body=b"")
+
     async def test_https_is_verified_against_the_test_ca(self):
         module = consumer()
         async with HttpTestServer(http=("plain.test",), https=("secure.test",)) as server:

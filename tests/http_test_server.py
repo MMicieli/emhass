@@ -75,6 +75,8 @@ class _Route:
     payload: object
     delay: float
     repeat: bool
+    body: bytes | str | None
+    headers: dict | None
     used: bool = False
 
     def matches(self, method: str, url: str) -> bool:
@@ -112,14 +114,28 @@ class HttpTestServer:
         self.unmatched: list[str] = []
         self.blocked: list[str] = []
 
-    def _declare(self, method, pattern, *, status=200, payload=None, delay=0.0, repeat=False):
+    def _declare(
+        self,
+        method,
+        pattern,
+        *,
+        status=200,
+        payload=None,
+        delay=0.0,
+        repeat=False,
+        body=None,
+        headers=None,
+    ):
         """Declare a response to a full URL (``str`` exact, or ``re.Pattern``).
 
         Each response is used once, in declaration order, unless ``repeat``. ``payload`` is
         sent as JSON; ``delay`` waits before answering (longer than the client timeout, it
-        never answers).
+        never answers). ``body`` is sent as it is, instead of ``payload``, with the JSON
+        content type unless ``headers`` names another.
         """
-        self._routes.append(_Route(method, pattern, status, payload, delay, repeat))
+        if payload is not None and body is not None:
+            raise ValueError("a response takes a payload or a body, not both")
+        self._routes.append(_Route(method, pattern, status, payload, delay, repeat, body, headers))
 
     get = functools.partialmethod(_declare, "GET")
     post = functools.partialmethod(_declare, "POST")
@@ -170,9 +186,13 @@ class HttpTestServer:
             return web.Response()
         route.used = True
         await asyncio.sleep(route.delay)
+        if route.body is not None:
+            body = route.body.encode() if isinstance(route.body, str) else route.body
+            headers = {"Content-Type": "application/json", **(route.headers or {})}
+            return web.Response(status=route.status, body=body, headers=headers)
         if route.payload is None:
-            return web.Response(status=route.status)
-        return web.json_response(route.payload, status=route.status)
+            return web.Response(status=route.status, headers=route.headers)
+        return web.json_response(route.payload, status=route.status, headers=route.headers)
 
     @contextlib.contextmanager
     def intercept(self, *modules):
