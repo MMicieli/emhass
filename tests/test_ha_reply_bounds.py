@@ -2,12 +2,14 @@
 period, more statistics rows than the period holds, a WebSocket message of any size, a
 request never answered, a redirect on a REST call, and a state that is not a number.
 
-Every server here is on 127.0.0.1 (or mocked with aioresponses); nothing leaves the host.
+Every server here is on 127.0.0.1 (injected request errors excepted,
+which make no connection); nothing leaves the host.
 The sizes are kept small enough that the old behaviour fails an assertion rather than
 the machine: the rows are dated decades apart, not centuries.
 """
 
 import asyncio
+import contextlib
 import gc
 import io
 import logging
@@ -31,10 +33,10 @@ import pandas as pd
 from aiohttp import web
 from websockets.asyncio.server import serve
 
-from emhass import connection_manager, participant_api, utils
+from emhass import connection_manager, participant_api, retrieve_hass, utils
 from emhass.retrieve_hass import RetrieveHass
 from emhass.websocket_client import AsyncWebSocketClient, RequestError, WebSocketError
-from tests.aioresponses_compat import aioresponses
+from tests.http_test_server import HttpTestServer
 
 root = pathlib.Path(utils.get_root(__file__, num_parent=2))
 emhass_conf = {
@@ -62,6 +64,30 @@ MAX_MESSAGE_BYTES = 8 * 2**20
 MARKER = "marker-5c1e"
 # A text only a server could have put in a log line (never written by EMHASS)
 SERVER_TEXT = "SERVER-TEXT-7f3a"
+
+
+@contextlib.asynccontextmanager
+async def _served(*hosts: str):
+    """A loopback server for ``hosts`` (``ha.invalid`` unless named), used by the modules
+    that make these REST requests; a request to any other host fails the block."""
+    async with HttpTestServer(http=hosts or ("ha.invalid",)) as server:
+        with server.intercept(retrieve_hass, utils):
+            yield server
+
+
+def _spy_requests():
+    """Record the arguments of every request, which is then made as usual."""
+    return patch.object(
+        aiohttp.ClientSession,
+        "_request",
+        autospec=True,
+        side_effect=aiohttp.ClientSession._request,
+    )
+
+
+def _failing_requests(error: BaseException):
+    """Every request raises ``error`` and nothing is sent: for errors a server cannot cause."""
+    return patch.object(aiohttp.ClientSession, "_request", side_effect=error)
 
 
 def _rh(hass_url: str = "http://ha.invalid:8123/", use_websocket: bool = False) -> RetrieveHass:
@@ -273,14 +299,14 @@ class TestSupervisorConfigRedirect(unittest.IsolatedAsyncioTestCase):
             conf = dict(emhass_conf)
             conf["data_path"] = pathlib.Path(tmp)
             target = "http://elsewhere.invalid/config"
-            with aioresponses() as mocked:
-                mocked.get(
+            async with _served("supervisor", "elsewhere.invalid") as server:
+                server.get(
                     "http://supervisor/core/api/config",
                     status=307,
                     headers={"Location": target},
                     repeat=True,
                 )
-                mocked.get(
+                server.get(
                     target,
                     status=200,
                     payload={
@@ -294,7 +320,8 @@ class TestSupervisorConfigRedirect(unittest.IsolatedAsyncioTestCase):
                 _, secrets = await utils.build_secrets(
                     conf, logger, options_path=str(path), secrets_path=""
                 )
-                urls = [str(url) for (_, url) in mocked.requests]
+                urls = [r.url for r in server.requests]
+        self.assertEqual(urls, ["http://supervisor/core/api/config"])
         self.assertNotIn(target, urls)
         self.assertNotEqual(secrets.get("time_zone"), "Pacific/Kiritimati")
 
@@ -314,8 +341,8 @@ class TestRestHistoryReplyBounds(unittest.IsolatedAsyncioTestCase):
 
     async def _get(self, payload, days=None):
         days = _a_past_day() if days is None else days
-        with aioresponses() as mocked:
-            mocked.get(self.URL, payload=payload, repeat=True)
+        async with _served() as server:
+            server.get(self.URL, payload=payload, repeat=True)
             ok = await asyncio.wait_for(
                 self.rh.get_data(days, [SENSOR], test_url=self.URL), CASE_TIMEOUT
             )
@@ -755,13 +782,13 @@ class TestLongHistoryStillFits(unittest.IsolatedAsyncioTestCase):
                 freq="D",
             )
             url = "http://ha.invalid:8123/api/history/period/"
-            with aioresponses() as mocked:
+            async with _served() as server:
                 for day in days:
                     rows = [
                         (str(100 + i % 7), day + pd.Timedelta(seconds=30 * i))
                         for i in range(2 * 1440)
                     ]
-                    mocked.get(
+                    server.get(
                         f"{url}{day.strftime('%Y-%m-%dT%H:%M:%SZ')}?filter_entity_id={SENSOR}&no_attributes",
                         payload=_history_rows(rows),
                     )
@@ -1029,15 +1056,17 @@ class TestParticipantStateRead(unittest.TestCase):
 class TestSupervisorConfigStatus(unittest.IsolatedAsyncioTestCase):
     @patch.dict(os.environ, {"SUPERVISOR_TOKEN": "sv-token"})
     async def test_only_a_2xx_reply_is_read(self):
+        url = "http://supervisor/core/api/config"
+        # HTTP gives a 304 no body, so that case only checks that the options are used
         for status in (301, 304, 307, 399):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
                 path = pathlib.Path(tmp) / "options.json"
                 path.write_bytes(orjson.dumps({"hass_url": "", "long_lived_token": "own"}))
                 conf = dict(emhass_conf)
                 conf["data_path"] = pathlib.Path(tmp)
-                with aioresponses() as mocked:
-                    mocked.get(
-                        "http://supervisor/core/api/config",
+                async with _served("supervisor") as server:
+                    server.get(
+                        url,
                         status=status,
                         payload={
                             "time_zone": "Pacific/Kiritimati",
@@ -1050,6 +1079,7 @@ class TestSupervisorConfigStatus(unittest.IsolatedAsyncioTestCase):
                     _, secrets = await utils.build_secrets(
                         conf, logger, options_path=str(path), secrets_path=""
                     )
+                self.assertEqual([r.url for r in server.requests], [url])
                 self.assertNotEqual(secrets.get("time_zone"), "Pacific/Kiritimati")
 
 
@@ -1071,9 +1101,9 @@ class TestRestCarriedStateAndTextStates(unittest.IsolatedAsyncioTestCase):
         )
 
     async def _get(self, replies: dict, days):
-        with aioresponses() as mocked:
+        async with _served() as server:
             for (day, var), rows in replies.items():
-                mocked.get(self._url(day, var), payload=_history_rows(rows))
+                server.get(self._url(day, var), payload=_history_rows(rows))
             return await asyncio.wait_for(
                 self.rh.get_data(days, list(dict.fromkeys(v for _, v in replies))), CASE_TIMEOUT
             )
@@ -1196,9 +1226,9 @@ class TestRestHistoryRowsReduced(unittest.IsolatedAsyncioTestCase):
         payload = _history_rows([("500", day), ("520", day + pd.Timedelta(hours=1))])
         payload[0][0]["attributes"] = {"big": [[], {}, [{}]]}
         payload[0][1]["state"] = {"not": "a scalar"}
-        with aioresponses() as mocked:
-            mocked.get(self.URL, payload=payload)
-            async with aiohttp.ClientSession() as session:
+        async with _served() as server:
+            server.get(self.URL, payload=payload)
+            async with retrieve_hass.aiohttp.ClientSession() as session:
                 rows = await self.rh._fetch_history_data(
                     session, self.URL, {}, SENSOR, day, is_first_day=True
                 )
@@ -1220,14 +1250,14 @@ class TestRestHistoryRowsReduced(unittest.IsolatedAsyncioTestCase):
         days = pd.DatetimeIndex([_a_past_day()[0] - pd.Timedelta(days=1), _a_past_day()[0]])
         india = "Asia/Kolkata"
         url = "http://ha.invalid:8123/api/history/period/"
-        with aioresponses() as mocked:
+        async with _served() as server:
             for n, day in enumerate(days):
                 stamps = [day + pd.Timedelta(minutes=30 * i) for i in range(48)]
                 rows = [
                     ("500", ts.tz_convert(india).isoformat() if n == 0 else ts.isoformat())
                     for ts in stamps
                 ]
-                mocked.get(
+                server.get(
                     f"{url}{day.strftime('%Y-%m-%dT%H:%M:%SZ')}?filter_entity_id={SENSOR}&no_attributes",
                     payload=_history_rows(rows),
                 )
@@ -1258,8 +1288,8 @@ class TestRestHistoryRowsReduced(unittest.IsolatedAsyncioTestCase):
             ("520", day + pd.Timedelta(hours=6)),
             ("530", day + pd.Timedelta(days=1, minutes=30)),
         ]
-        with aioresponses() as mocked:
-            mocked.get(self.URL, payload=_history_rows(rows), repeat=True)
+        async with _served() as server:
+            server.get(self.URL, payload=_history_rows(rows), repeat=True)
             ok = await asyncio.wait_for(
                 self.rh.get_data(pd.DatetimeIndex([day]), [SENSOR], test_url=self.URL),
                 CASE_TIMEOUT,
@@ -1277,8 +1307,8 @@ class TestRestHistoryRowsReduced(unittest.IsolatedAsyncioTestCase):
             ("-Infinity", day + pd.Timedelta(hours=2)),
             ("520", day + pd.Timedelta(hours=3)),
         ]
-        with aioresponses() as mocked:
-            mocked.get(self.URL, payload=_history_rows(rows), repeat=True)
+        async with _served() as server:
+            server.get(self.URL, payload=_history_rows(rows), repeat=True)
             ok = await asyncio.wait_for(
                 self.rh.get_data(pd.DatetimeIndex([day]), [SENSOR], test_url=self.URL),
                 CASE_TIMEOUT,
@@ -1312,9 +1342,9 @@ class TestRestHistoryRowsReduced(unittest.IsolatedAsyncioTestCase):
             "last_reported": pd.Timestamp.now(tz="UTC").isoformat(),
             "last_changed": day.isoformat(),
         }
-        with aioresponses() as mocked:
-            mocked.get(self.URL, payload=_history_rows(rows), repeat=True)
-            mocked.get(f"http://ha.invalid:8123/api/states/{SENSOR}", payload=live, repeat=True)
+        async with _served() as server:
+            server.get(self.URL, payload=_history_rows(rows), repeat=True)
+            server.get(f"http://ha.invalid:8123/api/states/{SENSOR}", payload=live, repeat=True)
             with self.assertLogs(logger, level="ERROR"):
                 ok = await asyncio.wait_for(
                     self.rh.get_data(
@@ -1366,9 +1396,9 @@ class TestLiveStateBounds(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_body_nested_too_deep_is_no_live_state(self):
         url = f"http://ha.invalid:8123/api/states/{SENSOR}"
-        with aioresponses() as mocked:
-            mocked.get(url, body="[" * 100_000 + "]" * 100_000)
-            async with aiohttp.ClientSession() as session:
+        async with _served() as server:
+            server.get(url, body="[" * 100_000 + "]" * 100_000)
+            async with retrieve_hass.aiohttp.ClientSession() as session:
                 with self.assertLogs(logger, level="ERROR"):
                     live = await self.rh._fetch_live_state(session, SENSOR, {})
         self.assertIsNone(live)
@@ -1650,25 +1680,26 @@ class TestRestReplySizeAndTime(unittest.IsolatedAsyncioTestCase):
             [1.0, 2.0], index=pd.date_range("2024-01-01", periods=2, freq="30min", tz="UTC")
         )
         try:
-            session = await rh._get_session()
-            self.assertLessEqual(session.timeout.total, 60)
-            with aioresponses() as mocked:
+            async with _served() as server:
+                session = await rh._get_session()
+                self.assertLessEqual(session.timeout.total, 60)
                 base = "http://ha.invalid:8123/"
-                mocked.get(f"{base}api/config", payload={"time_zone": "UTC"})
+                server.get(f"{base}api/config", payload={"time_zone": "UTC"})
                 history = (
                     f"{base}api/history/period/{day.strftime('%Y-%m-%dT%H:%M:%SZ')}"
                     f"?filter_entity_id={SENSOR}&no_attributes"
                 )
-                mocked.get(history, payload=_history_rows([("1", day), ("2", day)]))
-                mocked.get(f"{base}api/states/{SENSOR}", payload={})
-                mocked.post(f"{base}api/states/{SENSOR}", status=200, repeat=True)
-                await rh.get_ha_config()
-                await rh.get_data(pd.DatetimeIndex([day]), [SENSOR])
-                async with aiohttp.ClientSession() as other:
-                    await rh._fetch_live_state(other, SENSOR, {})
-                await rh.post_data(data, 0, SENSOR, "power", "W", "Load", "power")
-                await rh.post_scalar_sensor(SENSOR, 1.0, {})
-                calls = [(key, call) for key, values in mocked.requests.items() for call in values]
+                server.get(history, payload=_history_rows([("1", day), ("2", day)]))
+                server.get(f"{base}api/states/{SENSOR}", payload={})
+                server.post(f"{base}api/states/{SENSOR}", status=200, repeat=True)
+                with _spy_requests() as spy:
+                    await rh.get_ha_config()
+                    await rh.get_data(pd.DatetimeIndex([day]), [SENSOR])
+                    async with retrieve_hass.aiohttp.ClientSession() as other:
+                        await rh._fetch_live_state(other, SENSOR, {})
+                    await rh.post_data(data, 0, SENSOR, "power", "W", "Load", "power")
+                    await rh.post_scalar_sensor(SENSOR, 1.0, {})
+                calls = [(call.args[1:3], call) for call in spy.await_args_list]
         finally:
             await rh.close()
         self.assertEqual(len(calls), 5, [key for key, _ in calls])
@@ -1688,12 +1719,13 @@ class TestRestReplySizeAndTime(unittest.IsolatedAsyncioTestCase):
             conf["data_path"] = pathlib.Path(tmp)
             big = b'{"time_zone": "Pacific/Kiritimati", "latitude": 1.0, "longitude": 2.0, '
             big += b'"elevation": 3, "pad": "' + b"A" * (2 * 2**20) + b'"}'
-            with aioresponses() as mocked:
-                mocked.get("http://supervisor/core/api/config", body=big, repeat=True)
-                _, secrets = await utils.build_secrets(
-                    conf, logger, options_path=str(path), secrets_path=""
-                )
-                calls = [call for values in mocked.requests.values() for call in values]
+            async with _served("supervisor") as server:
+                server.get("http://supervisor/core/api/config", body=big, repeat=True)
+                with _spy_requests() as spy:
+                    _, secrets = await utils.build_secrets(
+                        conf, logger, options_path=str(path), secrets_path=""
+                    )
+                calls = spy.await_args_list
         self.assertNotEqual(secrets.get("time_zone"), "Pacific/Kiritimati")
         self.assertTrue(calls)
         for call in calls:
@@ -1918,48 +1950,45 @@ class TestErrorsAreLoggedByType(unittest.IsolatedAsyncioTestCase):
         data = pd.Series(
             [1.0, 2.0], index=pd.date_range("2024-01-01", periods=2, freq="30min", tz="UTC")
         )
-        with aioresponses() as mocked:
-            mocked.post(
-                f"http://ha.invalid:8123/api/states/{SENSOR}",
-                exception=aiohttp.ClientPayloadError(SERVER_TEXT),
-                repeat=True,
-            )
+        url = f"http://ha.invalid:8123/api/states/{SENSOR}"
+        with _failing_requests(aiohttp.ClientPayloadError(SERVER_TEXT)) as request:
             with self.assertLogs(logger, level="ERROR") as logs:
                 response, _ = await self.rh.post_data(
                     data, 0, SENSOR, "power", "W", "Load", "power"
                 )
+        self.assertEqual({call.args for call in request.await_args_list}, {("POST", url)})
         self.assertFalse(response.ok)
         self._assert_typed(logs, "ClientPayloadError")
 
     async def test_post_scalar_sensor(self):
-        with aioresponses() as mocked:
-            mocked.post(
-                f"http://ha.invalid:8123/api/states/{SENSOR}",
-                exception=aiohttp.ClientPayloadError(SERVER_TEXT),
-            )
+        url = f"http://ha.invalid:8123/api/states/{SENSOR}"
+        with _failing_requests(aiohttp.ClientPayloadError(SERVER_TEXT)) as request:
             with self.assertLogs(logger, level="ERROR") as logs:
                 posted = await self.rh.post_scalar_sensor(SENSOR, 1.0, {})
+        request.assert_awaited_once()
+        self.assertEqual(request.await_args.args, ("POST", url))
         self.assertFalse(posted)
         self._assert_typed(logs, "ClientPayloadError")
 
     async def test_history_network_and_unexpected_errors(self):
         url = "http://ha.invalid:8123/history"
         for error in (aiohttp.ClientPayloadError(SERVER_TEXT), RuntimeError(SERVER_TEXT)):
-            with self.subTest(type(error).__name__), aioresponses() as mocked:
-                mocked.get(url, exception=error, repeat=True)
+            with self.subTest(type(error).__name__), _failing_requests(error) as request:
                 with self.assertLogs(logger, level="ERROR") as logs:
                     ok = await self.rh.get_data(_a_past_day(), [SENSOR], test_url=url)
+                self.assertEqual({call.args for call in request.await_args_list}, {("GET", url)})
                 self.assertFalse(ok)
                 self._assert_typed(logs, type(error).__name__)
 
     async def test_live_state(self):
         url = f"http://ha.invalid:8123/api/states/{SENSOR}"
         for error in (aiohttp.ClientPayloadError(SERVER_TEXT), ValueError(SERVER_TEXT)):
-            with self.subTest(type(error).__name__), aioresponses() as mocked:
-                mocked.get(url, exception=error)
+            with self.subTest(type(error).__name__), _failing_requests(error) as request:
                 async with aiohttp.ClientSession() as session:
                     with self.assertLogs(logger, level="ERROR") as logs:
                         live = await self.rh._fetch_live_state(session, SENSOR, {})
+                request.assert_awaited_once()
+                self.assertEqual(request.await_args.args, ("GET", url))
                 self.assertIsNone(live)
                 self._assert_typed(logs, type(error).__name__)
 
@@ -2094,18 +2123,17 @@ class TestRestTimeouts(unittest.IsolatedAsyncioTestCase):
             response, _ = await rh.post_data(data, 0, SENSOR, "power", "W", "Load", "power")
             return response.ok
 
+        config = ("GET", f"{base}api/config")
+        state = f"{base}api/states/{SENSOR}"
         calls = {
-            "the configuration request": rh.get_ha_config,
-            f"the live state request for {SENSOR}": live,
-            f"the post to {SENSOR}": post,
-            "scalar post": lambda: rh.post_scalar_sensor(SENSOR, 1.0, {}),
+            "the configuration request": (rh.get_ha_config, config),
+            f"the live state request for {SENSOR}": (live, ("GET", state)),
+            f"the post to {SENSOR}": (post, ("POST", state)),
+            "scalar post": (lambda: rh.post_scalar_sensor(SENSOR, 1.0, {}), ("POST", state)),
         }
         try:
-            for what, call in calls.items():
-                with self.subTest(what), aioresponses() as mocked:
-                    mocked.get(f"{base}api/config", exception=TimeoutError())
-                    mocked.get(f"{base}api/states/{SENSOR}", exception=TimeoutError())
-                    mocked.post(f"{base}api/states/{SENSOR}", exception=TimeoutError())
+            for what, (call, expected) in calls.items():
+                with self.subTest(what), _failing_requests(TimeoutError()) as request:
                     with self.assertLogs(logger, level="ERROR") as logs:
                         self.assertFalse(await call())
                     text = _records_text(logs)
@@ -2113,6 +2141,8 @@ class TestRestTimeouts(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(f"Home Assistant did not answer {name} in time, so it", text)
                     self.assertIn("60 s for the call, 10 s to connect and 30 s between", text)
                     self.assertNotIn("TimeoutError", text)
+                    request.assert_awaited()
+                    self.assertEqual({sent.args for sent in request.await_args_list}, {expected})
         finally:
             await rh.close()
 
@@ -2148,11 +2178,16 @@ class TestRestTimeouts(unittest.IsolatedAsyncioTestCase):
                 path.write_bytes(orjson.dumps({"hass_url": "", "long_lived_token": "own"}))
                 conf = dict(emhass_conf)
                 conf["data_path"] = pathlib.Path(tmp)
-                with aioresponses() as mocked, self.assertLogs(logger, level="WARNING") as logs:
-                    mocked.get("http://supervisor/core/api/config", exception=error, repeat=True)
+                url = "http://supervisor/core/api/config"
+                with (
+                    _failing_requests(error) as request,
+                    self.assertLogs(logger, level="WARNING") as logs,
+                ):
                     _, secrets = await utils.build_secrets(
                         conf, logger, options_path=str(path), secrets_path=""
                     )
+                request.assert_awaited_once()
+                self.assertEqual(request.await_args.args, ("GET", url))
                 self.assertEqual(secrets["hass_url"], "http://supervisor/core/api")
                 text = _records_text(logs)
                 self.assertIn(type(error).__name__, text)
@@ -2191,8 +2226,8 @@ class TestSupervisorConfigShapes(unittest.IsolatedAsyncioTestCase):
                 path.write_bytes(orjson.dumps({"hass_url": "", "long_lived_token": "own"}))
                 conf = dict(emhass_conf)
                 conf["data_path"] = pathlib.Path(tmp)
-                with aioresponses() as mocked:
-                    mocked.get(
+                async with _served("supervisor") as server:
+                    server.get(
                         "http://supervisor/core/api/config",
                         body=orjson.dumps(payload),
                         repeat=True,
@@ -2531,8 +2566,8 @@ class TestRestHistoryRowFilters(unittest.IsolatedAsyncioTestCase):
 
     async def _get(self, payload, day=None, **kwargs):
         day = _a_past_day()[0] if day is None else day
-        with aioresponses() as mocked:
-            mocked.get(self.URL, payload=payload, repeat=True)
+        async with _served() as server:
+            server.get(self.URL, payload=payload, repeat=True)
             ok = await asyncio.wait_for(
                 self.rh.get_data(pd.DatetimeIndex([day]), [SENSOR], test_url=self.URL, **kwargs),
                 CASE_TIMEOUT,
@@ -2725,9 +2760,9 @@ class TestRestHistoryRowFilters(unittest.IsolatedAsyncioTestCase):
             for i in range(n)
         ]
         body = orjson.dumps([rows])
-        with aioresponses() as mocked:
-            mocked.get(self.URL, body=body)
-            async with aiohttp.ClientSession() as session:
+        async with _served() as server:
+            server.get(self.URL, body=body)
+            async with retrieve_hass.aiohttp.ClientSession() as session:
                 gc.collect()
                 tracemalloc.start()
                 try:
@@ -3011,17 +3046,17 @@ class TestHistoryRequestsAndPublishOrder(unittest.IsolatedAsyncioTestCase):
             path.write_bytes(orjson.dumps({"hass_url": "", "long_lived_token": "own"}))
             conf = dict(emhass_conf)
             conf["data_path"] = pathlib.Path(tmp)
-            with aioresponses() as mocked:
-                mocked.get(
+            async with _served("supervisor") as server:
+                server.get(
                     "http://supervisor/core/api/config",
                     payload={"time_zone": "UTC", "latitude": 1.0, "longitude": 2.0, "elevation": 3},
                     repeat=True,
                 )
                 await utils.build_secrets(conf, logger, options_path=str(path), secrets_path="")
-                sent = [call.kwargs for calls in mocked.requests.values() for call in calls]
+                sent = server.headers
         self.assertTrue(sent)
-        for kwargs in sent:
-            self.assertEqual(kwargs["headers"].get("Accept-Encoding"), "identity")
+        for headers in sent:
+            self.assertEqual(headers.get("Accept-Encoding"), "identity")
 
     async def test_a_publish_posts_the_control_entities_first(self):
         from emhass import command_line
