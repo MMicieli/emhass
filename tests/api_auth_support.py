@@ -22,15 +22,14 @@ class AuthSupportBase(unittest.IsolatedAsyncioTestCase):
     """A data folder, a clean environment and a test client whose connection can be chosen."""
 
     async def asyncSetUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.dir = pathlib.Path(self.tmp.name)
+        # Cleanups, not asyncTearDown: they also run when a set-up step fails.
+        self.dir = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.data = self.dir / "data"
         self.data.mkdir()
-        self.original_conf = web_server.emhass_conf
-        web_server.emhass_conf = {"data_path": self.data}
+        self.enterContext(patch.object(web_server, "emhass_conf", {"data_path": self.data}))
         api_auth.reset()
-        self.env = patch.dict(os.environ, {}, clear=False)
-        self.env.start()
+        self.addCleanup(api_auth.reset)
+        self.enterContext(patch.dict(os.environ))
         for name in (
             api_auth.ENV_NAME,
             api_auth.DISABLE_ENV,
@@ -40,21 +39,13 @@ class AuthSupportBase(unittest.IsolatedAsyncioTestCase):
             "SUPERVISOR_TOKEN",
         ):
             os.environ.pop(name, None)
-        self.delay = patch.object(api_auth, "FAILED_LOGIN_DELAY_S", 0)
-        self.delay.start()
-        self.action = patch("emhass.web_server._action_call_unlocked", new_callable=AsyncMock)
-        self.mock_action = self.action.start()
+        self.enterContext(patch.object(api_auth, "FAILED_LOGIN_DELAY_S", 0))
+        self.mock_action = self.enterContext(
+            patch("emhass.web_server._action_call_unlocked", new_callable=AsyncMock)
+        )
         self.mock_action.return_value = "ran"
         self.client = web_server.app.test_client()
         self.logger = logging.getLogger("test_api_auth_support")
-
-    async def asyncTearDown(self):
-        self.action.stop()
-        self.delay.stop()
-        self.env.stop()
-        api_auth.reset()
-        web_server.emhass_conf = self.original_conf
-        self.tmp.cleanup()
 
     async def send(self, method, path, *, port=5000, peer=OUTSIDER, headers=None, **kwargs):
         """One request over a connection accepted on ``port`` from ``peer`` (the ASGI scope's

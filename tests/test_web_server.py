@@ -1455,12 +1455,12 @@ class TestRuntimeParametersLog(unittest.IsolatedAsyncioTestCase):
         self.assertIn('"sensor.küche_load"', logged)
 
     async def test_json_log_line_stays_one_escaped_line(self):
-        hostile = "x\r\nERROR - forged\x1b[31m\x7f  \x85\t\x00‮"
+        hostile = "x\r\nERROR - forged\x1b[31m\x7f  \x85\t\x00\u202e"
         logged = await self.logged_params({"note": hostile})
         self.assertEqual(orjson.loads(logged), {"note": hostile})
         for special in ("\r", "\n", "\x1b", "\x7f", " ", " ", "\x85", "\t", "\x00"):
             self.assertNotIn(special, logged)
-        self.assertNotIn("‮", logged)
+        self.assertNotIn("\u202e", logged)
 
 
 class TestContinualPublishStart(unittest.IsolatedAsyncioTestCase):

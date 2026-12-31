@@ -2552,25 +2552,23 @@ class TestUtils(unittest.IsolatedAsyncioTestCase):
             "influxdb_username": "user",
             "influxdb_password": "password",  # pragma: allowlist secret
         }
-        with (
-            patch.dict(os.environ),
-            self.assertRaises(aiohttp.ClientResponseError) as caught,
-        ):
+        with patch.dict(os.environ):
             os.environ.pop("INFLUXDB_USERNAME", None)
             os.environ.pop("INFLUXDB_PASSWORD", None)
-            await utils._fetch_influx_thermal_window(
-                rh_conf,
-                "sensor.t_in",
-                "sensor.t_out",
-                "",
-                "",
-                "",
-                idx[0],
-                idx[-1],
-                30,
-                1000.0,
-                logger,
-            )
+            with self.assertRaises(aiohttp.ClientResponseError) as caught:
+                await utils._fetch_influx_thermal_window(
+                    rh_conf,
+                    "sensor.t_in",
+                    "sensor.t_out",
+                    "",
+                    "",
+                    "",
+                    idx[0],
+                    idx[-1],
+                    30,
+                    1000.0,
+                    logger,
+                )
         self.assertEqual(caught.exception.status, 307)
         self.assertEqual(reached, [])
 
