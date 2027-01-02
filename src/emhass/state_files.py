@@ -52,6 +52,13 @@ import meteorjson as orjson
 
 PARAMS_FILE = "params.json"
 INJECTION_FILE = "injection_dict.json"
+RESULTS_FILE = "opt_res_latest.csv"
+PLAN_FILE = "plan_latest.json"
+LAST_RUN_FILE = "last_run.json"
+_ENTITIES_NOT_EMPTIED = "The entities folder could not be emptied (%s)"
+_NOT_RESULTS = "not a results table"
+_NOT_RUN_RECORD = "not a run record"
+_NOT_PLAN = "not a plan"
 LEGACY_PARAMS_FILE = "params.pkl"
 LEGACY_INJECTION_FILE = "injection_dict.pkl"
 KEY_FILE = "data_signing.key"
@@ -367,20 +374,11 @@ def injection_path(emhass_conf: dict) -> pathlib.Path:
 # Reading
 
 
-def read_regular_file(path, *, nofollow: bool, max_size: int | None = None) -> bytes:
-    """The bytes of ``path``, refused (NotARegularFile) unless it is a regular file.
-
-    Opened without blocking, so a FIFO cannot hold the reader, and checked on the
-    open file. With ``nofollow`` a link in place of the file is refused too.
-    FileNotFoundError and PermissionError pass through."""
-    path = str(path)
-    flags = os.O_RDONLY | _O_BINARY | _O_CLOEXEC | _O_NONBLOCK
-    if nofollow:
-        if _O_NOFOLLOW == 0 and os.path.islink(path):  # Windows
-            raise NotARegularFile(f"{os.path.basename(path)} is a link")
-        flags |= _O_NOFOLLOW
+def _open_for_reading(path: str, flags: int) -> int:
+    """os.open for read_regular_file: NotARegularFile for a folder, a link or a special
+    file. FileNotFoundError and PermissionError pass through."""
     try:
-        fd = os.open(path, flags)
+        return os.open(path, flags)
     except FileNotFoundError:
         raise
     except PermissionError as exc:
@@ -393,6 +391,21 @@ def read_regular_file(path, *, nofollow: bool, max_size: int | None = None) -> b
         if exc.errno in (errno.ELOOP, errno.EMLINK, errno.ENXIO):
             raise NotARegularFile(f"{os.path.basename(path)} is not a regular file") from exc
         raise
+
+
+def read_regular_file(path, *, nofollow: bool, max_size: int | None = None) -> bytes:
+    """The bytes of ``path``, refused (NotARegularFile) unless it is a regular file.
+
+    Opened without blocking, so a FIFO cannot hold the reader, and checked on the
+    open file. With ``nofollow`` a link in place of the file is refused too.
+    FileNotFoundError and PermissionError pass through."""
+    path = str(path)
+    flags = os.O_RDONLY | _O_BINARY | _O_CLOEXEC | _O_NONBLOCK
+    if nofollow:
+        if _O_NOFOLLOW == 0 and os.path.islink(path):  # Windows
+            raise NotARegularFile(f"{os.path.basename(path)} is a link")
+        flags |= _O_NOFOLLOW
+    fd = _open_for_reading(path, flags)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
@@ -767,6 +780,22 @@ _IN_PLACE_INVALID = b"\x00"
 _IN_PLACE_SETTLE_S = 0.05
 
 
+def _rewrite_on_path(path, content: bytes, name: str) -> None:
+    """write_in_place_outside_private without folder descriptors (Windows): the same
+    checks, made on paths (racy)."""
+    if os.path.islink(path):
+        raise SharedFolderWrite(f"{name} was not written: it is a link")
+    check_link_target(path, os.path.realpath(path))
+    try:
+        f = open(path, "r+b")  # noqa: SIM115 - never creates the file
+    except (IsADirectoryError, PermissionError) as exc:
+        if os.path.isdir(path):  # Windows answers PermissionError for a folder
+            raise SharedFolderWrite(f"{name} was not written: it is not a regular file") from exc
+        raise
+    with f:
+        _rewrite_open_file(f.fileno(), content, name)
+
+
 def write_in_place_outside_private(path, content: bytes) -> None:
     """Write ``content`` over the file ``path`` in place, for a file that cannot be
     replaced whole: a file bind-mounted on its own (renaming over it fails with EBUSY).
@@ -792,19 +821,7 @@ def write_in_place_outside_private(path, content: bytes) -> None:
     the new one or one that does not parse."""
     name = os.path.basename(str(path))
     if not _DIR_FDS:
-        if os.path.islink(path):
-            raise SharedFolderWrite(f"{name} was not written: it is a link")
-        check_link_target(path, os.path.realpath(path))
-        try:
-            f = open(path, "r+b")  # noqa: SIM115 - never creates the file
-        except (IsADirectoryError, PermissionError) as exc:
-            if os.path.isdir(path):  # Windows answers PermissionError for a folder
-                raise SharedFolderWrite(
-                    f"{name} was not written: it is not a regular file"
-                ) from exc
-            raise
-        with f:
-            _rewrite_open_file(f.fileno(), content, name)
+        _rewrite_on_path(path, content, name)
         return
     folder = os.path.dirname(os.path.abspath(str(path)))
     dfd = _open_write_folder(folder, name)
@@ -1024,6 +1041,42 @@ async def read_injection(emhass_conf: dict) -> dict | None:
     return await asyncio.to_thread(_read_injection_sync, emhass_conf)
 
 
+def _remove_legacy_in(folder: pathlib.Path, outside: bool, logger: logging.Logger) -> None:
+    """remove_legacy_files for one folder; ``outside``: it is not in the private folder."""
+    for name in (LEGACY_PARAMS_FILE, LEGACY_INJECTION_FILE):
+        try:
+            if outside:
+                _unlink_in_folder(folder, name)
+            else:
+                (folder / name).unlink()  # a link is removed, not followed
+        except FileNotFoundError:
+            continue
+        except NotARegularFile:
+            logger.warning(
+                "The data folder is a link or not a folder, so %s and %s, which this "
+                "version no longer reads, were not deleted there. Delete %s and %s "
+                "in that folder by hand: %s can hold the Home Assistant token",
+                LEGACY_PARAMS_FILE,
+                LEGACY_INJECTION_FILE,
+                LEGACY_PARAMS_FILE,
+                LEGACY_INJECTION_FILE,
+                LEGACY_PARAMS_FILE,
+            )
+            return
+        except OSError as exc:
+            logger.warning(
+                "Could not delete %s, which this version no longer reads (%s)",
+                name,
+                type(exc).__name__,
+            )
+            continue
+        logger.info(
+            "Deleted %s from an older version: this version keeps that state as JSON in "
+            "the private folder",
+            name,
+        )
+
+
 def remove_legacy_files(emhass_conf: dict, logger: logging.Logger) -> None:
     """Delete the pickled params and results page an older version left in the data
     folder (and the private folder). Neither is read any more; params.pkl holds the Home
@@ -1041,38 +1094,7 @@ def remove_legacy_files(emhass_conf: dict, logger: logging.Logger) -> None:
             continue
         seen.add(_norm(folder))
         outside = not _within(_norm(folder), private)
-        for name in (LEGACY_PARAMS_FILE, LEGACY_INJECTION_FILE):
-            try:
-                if outside:
-                    _unlink_in_folder(folder, name)
-                else:
-                    (folder / name).unlink()  # a link is removed, not followed
-            except FileNotFoundError:
-                continue
-            except NotARegularFile:
-                logger.warning(
-                    "The data folder is a link or not a folder, so %s and %s, which this "
-                    "version no longer reads, were not deleted there. Delete %s and %s "
-                    "in that folder by hand: %s can hold the Home Assistant token",
-                    LEGACY_PARAMS_FILE,
-                    LEGACY_INJECTION_FILE,
-                    LEGACY_PARAMS_FILE,
-                    LEGACY_INJECTION_FILE,
-                    LEGACY_PARAMS_FILE,
-                )
-                break
-            except OSError as exc:
-                logger.warning(
-                    "Could not delete %s, which this version no longer reads (%s)",
-                    name,
-                    type(exc).__name__,
-                )
-                continue
-            logger.info(
-                "Deleted %s from an older version: this version keeps that state as JSON in "
-                "the private folder",
-                name,
-            )
+        _remove_legacy_in(folder, outside, logger)
 
 
 def _unlink_in_folder(folder, name: str) -> None:
@@ -1151,7 +1173,7 @@ def empty_entities_folder(emhass_conf: dict, log: logging.Logger) -> pathlib.Pat
     except FileNotFoundError:
         return ent_path
     except OSError as exc:
-        log.warning("The entities folder could not be emptied (%s)", type(exc).__name__)
+        log.warning(_ENTITIES_NOT_EMPTIED, type(exc).__name__)
         return ent_path
     skipped = 0
     for entry in entries:
@@ -1183,7 +1205,7 @@ def _empty_entities_by_fd(ent_path: pathlib.Path, log: logging.Logger) -> pathli
                 pass
             log.warning("entities was a link; the link was removed")
         else:
-            log.warning("The entities folder could not be emptied (%s)", type(exc).__name__)
+            log.warning(_ENTITIES_NOT_EMPTIED, type(exc).__name__)
         return ent_path
     skipped = 0
     try:
@@ -1197,7 +1219,7 @@ def _empty_entities_by_fd(ent_path: pathlib.Path, log: logging.Logger) -> pathli
             except OSError:
                 skipped += 1  # turned into a folder meanwhile, say
     except OSError as exc:
-        log.warning("The entities folder could not be emptied (%s)", type(exc).__name__)
+        log.warning(_ENTITIES_NOT_EMPTIED, type(exc).__name__)
     finally:
         os.close(dfd)
     if skipped:
@@ -1542,8 +1564,8 @@ _LEFTOVER_NAMES = frozenset(
         "weather_forecast_data.pkl",
         "action_logs.txt",
         "logger_emhass.log",
-        "last_run.json",
-        "plan_latest.json",
+        LAST_RUN_FILE,
+        PLAN_FILE,
         "battery_identification.json",
         "coordinator_remote_commits.json",
         "participant_commits.json",
@@ -1600,7 +1622,7 @@ def warn_leftover_files(
             + " (a link, not a regular file, too large or not what EMHASS writes). "
             + (
                 "Run an optimization before the next publish-data. "
-                if "opt_res_latest.csv" in refused
+                if RESULTS_FILE in refused
                 else "The next optimization makes them again. "
             )
         )
@@ -1638,9 +1660,9 @@ IMPORT_MARK_FILE = "data_folder_import.json"
 # (opt_res_latest.csv: a week at 5-minute steps, 2016 rows, with 100 columns of 20
 # characters is about 4 MiB; EMHASS's usual file, a day or two at 30 minutes, is tens of kB)
 IMPORTED_FILES = {
-    "opt_res_latest.csv": 8 << 20,
-    "plan_latest.json": 32 << 20,
-    "last_run.json": 1 << 20,
+    RESULTS_FILE: 8 << 20,
+    PLAN_FILE: 32 << 20,
+    LAST_RUN_FILE: 1 << 20,
 }
 _IMPORT_ROWS_MAX = 200_000
 _IMPORT_COLUMNS_MAX = 1000
@@ -1682,16 +1704,16 @@ def _results_header(raw: bytes) -> list[str]:
 
     end = raw.find(b"\n", 0, _IMPORT_HEADER_MAX + 1)
     if end < 0:
-        raise ImportRefused("not a results table")
+        raise ImportRefused(_NOT_RESULTS)
     head = raw[:end]
     # EMHASS never quotes a column name; a quoted name can hold a line end, and pandas
     # would then read a longer header than the line checked here
     if head.count(b",") > _IMPORT_COLUMNS_MAX or b'"' in head:
-        raise ImportRefused("not a results table")
+        raise ImportRefused(_NOT_RESULTS)
     try:
         names = next(csv.reader([head.rstrip(b"\r").decode("utf-8")]))
     except (UnicodeDecodeError, csv.Error, StopIteration) as exc:
-        raise ImportRefused("not a results table") from exc
+        raise ImportRefused(_NOT_RESULTS) from exc
     if (
         not names
         or names[0] != "timestamp"
@@ -1700,7 +1722,7 @@ def _results_header(raw: bytes) -> list[str]:
         or not all(n and _short_text(n, _IMPORT_NAME_MAX) and n.isprintable() for n in names)
         or not any(n in names for n in _IMPORT_RESULTS_COLUMNS)
     ):
-        raise ImportRefused("not a results table")
+        raise ImportRefused(_NOT_RESULTS)
     return names
 
 
@@ -1713,9 +1735,9 @@ def _checked_results_csv(raw: bytes) -> bytes:
     try:
         frame = pd.read_csv(io.BytesIO(raw), index_col="timestamp")
         if ["timestamp", *frame.columns] != names:  # what pandas read is the header checked
-            raise ImportRefused("not a results table")
+            raise ImportRefused(_NOT_RESULTS)
         if pd.api.types.is_numeric_dtype(frame.index):  # dates are text in EMHASS's file
-            raise ImportRefused("not a results table")
+            raise ImportRefused(_NOT_RESULTS)
         pd.to_datetime(frame.index, utc=True)
     except (
         ValueError,
@@ -1724,15 +1746,15 @@ def _checked_results_csv(raw: bytes) -> bytes:
         IndexError,
         OverflowError,
     ) as exc:
-        raise ImportRefused("not a results table") from exc
+        raise ImportRefused(_NOT_RESULTS) from exc
     if not 0 < len(frame) <= _IMPORT_ROWS_MAX:  # the columns: _results_header
-        raise ImportRefused("not a results table")
+        raise ImportRefused(_NOT_RESULTS)
     for column in frame.columns:
         values = frame[column]
         if not pd.api.types.is_numeric_dtype(values) and not all(
-            _scalar(v) for v in values if v == v
+            _scalar(v) for v in values.dropna()
         ):
-            raise ImportRefused("not a results table")
+            raise ImportRefused(_NOT_RESULTS)
     return frame.to_csv(index_label="timestamp").encode("utf-8")
 
 
@@ -1758,19 +1780,28 @@ def _checked_last_run(raw: bytes) -> bytes:
     try:
         data = orjson.loads(raw)
     except orjson.JSONDecodeError as exc:
-        raise ImportRefused("not a run record") from exc
+        raise ImportRefused(_NOT_RUN_RECORD) from exc
     if not isinstance(data, dict) or not _short_text(data.get("timestamp"), 64):
-        raise ImportRefused("not a run record")
+        raise ImportRefused(_NOT_RUN_RECORD)
     # A run that has not happened yet would keep /healthz answering ok
     if _future_or_junk(data["timestamp"]):
-        raise ImportRefused("not a run record")
+        raise ImportRefused(_NOT_RUN_RECORD)
     out = {}
     for key, ok in _LAST_RUN_FIELDS.items():
         if key in data:
             if not ok(data[key]):
-                raise ImportRefused("not a run record")
+                raise ImportRefused(_NOT_RUN_RECORD)
             out[key] = data[key]
     return orjson.dumps(out, option=orjson.OPT_INDENT_2)
+
+
+def _plain_row(row) -> bool:
+    """A plan row: a dict of at most _IMPORT_COLUMNS_MAX short names and plain values."""
+    return (
+        isinstance(row, dict)
+        and len(row) <= _IMPORT_COLUMNS_MAX
+        and all(_short_text(k, 200) and _scalar(v) for k, v in row.items())
+    )
 
 
 def _checked_plan(raw: bytes) -> bytes:
@@ -1780,27 +1811,22 @@ def _checked_plan(raw: bytes) -> bytes:
     try:
         data = orjson.loads(raw)
     except orjson.JSONDecodeError as exc:
-        raise ImportRefused("not a plan") from exc
+        raise ImportRefused(_NOT_PLAN) from exc
     if not isinstance(data, dict):
-        raise ImportRefused("not a plan")
+        raise ImportRefused(_NOT_PLAN)
     plan = data.get("plan")
     if not isinstance(plan, list) or len(plan) > _IMPORT_ROWS_MAX:
-        raise ImportRefused("not a plan")
-    for row in plan:
-        if (
-            not isinstance(row, dict)
-            or len(row) > _IMPORT_COLUMNS_MAX
-            or not all(_short_text(k, 200) and _scalar(v) for k, v in row.items())
-        ):
-            raise ImportRefused("not a plan")
+        raise ImportRefused(_NOT_PLAN)
+    if not all(_plain_row(row) for row in plan):
+        raise ImportRefused(_NOT_PLAN)
     out = {"plan": plan}
     for key in ("emhass_schema_version", "generated_at", "plan_id", "origin"):
         if key in data:
             if not _short_text(data[key], 200):
-                raise ImportRefused("not a plan")
+                raise ImportRefused(_NOT_PLAN)
             out[key] = data[key]
     if "generated_at" not in out or _future_or_junk(out["generated_at"]):
-        raise ImportRefused("not a plan")
+        raise ImportRefused(_NOT_PLAN)
     return orjson.dumps(out)
 
 
@@ -1814,9 +1840,9 @@ def _future_or_junk(value) -> bool:
 
 
 _IMPORT_CHECKS = {
-    "opt_res_latest.csv": _checked_results_csv,
-    "plan_latest.json": _checked_plan,
-    "last_run.json": _checked_last_run,
+    RESULTS_FILE: _checked_results_csv,
+    PLAN_FILE: _checked_plan,
+    LAST_RUN_FILE: _checked_last_run,
 }
 
 
@@ -1826,13 +1852,65 @@ def _private_example(path: pathlib.Path) -> bool:
     take-over counts it as absent, so the last results of the older version replace it.
     Compared with SHA-256 digests compiled into EMHASS, never with a file read at run
     time."""
-    if path.name != "opt_res_latest.csv":
+    if path.name != RESULTS_FILE:
         return False
     try:
         content = read_regular_file(path, nofollow=True, max_size=_SHIPPED_RESULTS_MAX)
     except OSError:
         return False
     return is_shipped_results(content)
+
+
+def _claim_import_mark(mark: pathlib.Path, log: logging.Logger) -> bool:
+    """Make the import mark exclusively. False when it is already there or cannot be
+    made: nothing is then taken over."""
+    try:
+        fd = os.open(
+            mark,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC | _O_BINARY,
+            0o600,
+        )
+    except FileExistsError:
+        return False
+    except OSError as exc:
+        log.warning(
+            "The import mark could not be saved (%s); nothing taken over", type(exc).__name__
+        )
+        return False
+    try:
+        os.write(fd, b'{"started": true}')
+    finally:
+        os.close(fd)
+    return True
+
+
+def _take_over(
+    emhass_conf: dict, own: pathlib.Path, name: str, cap: int, log: logging.Logger
+) -> bool | None:
+    """Take over one of IMPORTED_FILES into ``own``: True when taken, False when refused,
+    None when there is nothing to take."""
+    example = os.path.lexists(own / name) and _private_example(own / name)
+    if os.path.lexists(own / name) and not example:
+        return None
+    try:
+        raw = read_input(emhass_conf, input_dir(emhass_conf) / name, cap)
+        content = _IMPORT_CHECKS[name](raw)
+    except FileNotFoundError:
+        return None
+    except (OSError, ImportRefused):
+        return False
+    try:
+        replace_whole_sync(own / name, content)  # 0600, as EMHASS's own files there
+    except OSError as exc:
+        log.warning("%s could not be taken over (%s)", name, type(exc).__name__)
+        return False
+    log.info(
+        "Took over %s from the data folder once (read as data and checked); EMHASS "
+        "keeps it in its private folder from now on%s",
+        name,
+        " (it replaces the example file EMHASS ships)" if example else "",
+    )
+    return True
 
 
 def import_previous_results(emhass_conf: dict, log: logging.Logger) -> tuple[list[str], list[str]]:
@@ -1858,49 +1936,13 @@ def import_previous_results(emhass_conf: dict, log: logging.Logger) -> tuple[lis
     # The mark first, made exclusively: a start stopped part way through (killed, out
     # of memory) does not import again at the next start, and of two workers starting
     # at once only the one that made it imports
-    try:
-        fd = os.open(
-            mark,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC | _O_BINARY,
-            0o600,
-        )
-    except FileExistsError:
+    if not _claim_import_mark(mark, log):
         return [], []
-    except OSError as exc:
-        log.warning(
-            "The import mark could not be saved (%s); nothing taken over", type(exc).__name__
-        )
-        return [], []
-    try:
-        os.write(fd, b'{"started": true}')
-    finally:
-        os.close(fd)
     imported, refused = [], []
     for name, cap in IMPORTED_FILES.items():
-        example = os.path.lexists(own / name) and _private_example(own / name)
-        if os.path.lexists(own / name) and not example:
-            continue
-        try:
-            raw = read_input(emhass_conf, input_dir(emhass_conf) / name, cap)
-            content = _IMPORT_CHECKS[name](raw)
-        except FileNotFoundError:
-            continue
-        except (OSError, ImportRefused):
-            refused.append(name)
-            continue
-        try:
-            replace_whole_sync(own / name, content)  # 0600, as EMHASS's own files there
-        except OSError as exc:
-            log.warning("%s could not be taken over (%s)", name, type(exc).__name__)
-            refused.append(name)
-            continue
-        imported.append(name)
-        log.info(
-            "Took over %s from the data folder once (read as data and checked); EMHASS "
-            "keeps it in its private folder from now on%s",
-            name,
-            " (it replaces the example file EMHASS ships)" if example else "",
-        )
+        taken = _take_over(emhass_conf, own, name, cap, log)
+        if taken is not None:
+            (imported if taken else refused).append(name)
     try:
         replace_whole_sync(mark, orjson.dumps({"imported": imported, "refused": refused}))
     except OSError as exc:
