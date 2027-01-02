@@ -31,7 +31,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, TypedDict, overload
+from typing import Any, Literal, NamedTuple, TypedDict, overload
 
 import numpy as np
 
@@ -50,6 +50,7 @@ from emhass.coordinator.meter import Bus, bus_cost
 from emhass.coordinator.model import (
     BatteryConfig,
     Forecasts,
+    SetLimit,
     SiteConfig,
 )
 from emhass.coordinator.submeter import (
@@ -173,6 +174,68 @@ class DWResult:
     # set limit -> its premium, currency/kWh (its row's dual): what its
     # members paid on top of their bus's price while it bound.
     limit_prices: dict[str, np.ndarray] = field(default_factory=dict)
+
+
+def _per_slot(v, n: int) -> np.ndarray:
+    """`v` (a scalar or one value per slot) as `n` floats."""
+    return np.broadcast_to(v, (n,)).astype(float)
+
+
+def _dual_sides(
+    x: np.ndarray, lb: np.ndarray, ub: np.ndarray, red: np.ndarray, tol_r: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Which variables are free to move, and the bound each holds at."""
+    tol_x = 1e-6 * (
+        1.0
+        + np.minimum(
+            np.abs(np.where(np.isfinite(lb), lb, 0.0)),
+            np.abs(np.where(np.isfinite(ub), ub, 0.0)),
+        )
+    )
+    free = ub - lb > tol_x
+    # +1: holds at its lower bound (keep red >= 0), -1: at its upper
+    # (keep red <= 0), 0: strictly between (pins every row it is in)
+    side = np.where(
+        red > tol_r,
+        1,
+        np.where(red < -tol_r, -1, np.where(x - lb <= tol_x, 1, np.where(ub - x <= tol_x, -1, 0))),
+    )
+    return free, side
+
+
+class _DualSystem(NamedTuple):
+    """The master's duals and reduced costs, with its matrix sorted by row."""
+
+    y: np.ndarray  # shifted in place
+    red: np.ndarray  # kept in step with y, in place
+    cols: np.ndarray
+    vals: np.ndarray
+    start: np.ndarray
+    free: np.ndarray
+    side: np.ndarray
+
+    def move(self, at: list[tuple[int, float]], target: float) -> None:
+        """Shift y[i] by f * d for each (i, f): d toward target - y[at[0]]."""
+        k = np.concatenate([np.arange(self.start[i], self.start[i + 1]) for i, _ in at])
+        f = np.concatenate([np.full(self.start[i + 1] - self.start[i], fi) for i, fi in at])
+        J, inv = np.unique(self.cols[k], return_inverse=True)
+        a = np.bincount(inv, weights=self.vals[k] * f, minlength=len(J))
+        on = self.free[J] & (np.abs(a) > 1e-12)
+        J, a = J[on], a[on]
+        s = self.side[J]
+        if np.any(s == 0):
+            return
+        r = self.red[J]
+        # red_j - a_j * d keeps its sign: a bound on d from each
+        bound = np.where(s > 0, np.maximum(r, 0.0), np.minimum(r, 0.0)) / a
+        upper = (s > 0) == (a > 0)
+        hi = float(np.min(bound[upper], initial=np.inf))
+        lo = float(np.max(bound[~upper], initial=-np.inf))
+        d = min(max(target - self.y[at[0][0]], min(lo, 0.0)), max(hi, 0.0))
+        if d != 0.0:
+            for i, fi in at:
+                self.y[i] += fi * d
+            self.red[J] -= a * d
 
 
 class DWCoordinator:
@@ -491,8 +554,33 @@ class DWCoordinator:
         breach price; and the PV clipped on it. At each set limit: its
         members' total within the limit, and beyond it at the breach price.
         """
-        g, fc, dt = self.cfg.grid, self.fc, self.dt
+        g, fc = self.cfg.grid, self.fc
         cfg, topo, n = self.cfg, self.topo, self.n
+        inf = self._inflow_cap()
+        blocks: list[tuple[list[tuple[int, float]], np.ndarray, np.ndarray]] = []
+        rhs = np.zeros(len(self.rows) * n)
+
+        for root in topo.roots:
+            self._add_root_blocks(root, inf, blocks, rhs)
+
+        bn = breach_price(g, fc.buy, fc.sell)  # a rating is a limit even with no grid limit
+        # node -> the block indices of its link: (send within / past, take within / past)
+        self.link_blocks: dict[str, tuple[list[int], list[int]]] = {}
+        for node in topo.nodes:
+            self._add_node_blocks(node, inf, bn, blocks, rhs)
+
+        for lim in cfg.set_limits:
+            self._add_set_limit_blocks(lim, inf, bn, blocks)
+        self.blocks = blocks
+        self.rhs_bal = rhs
+        # the main meter's own, as earlier releases exposed them: (coef, cost, upper)
+        self.meter_blocks = [
+            (rc[0][1], cost, up) for rc, cost, up in blocks if rc[0][0] == 0 and len(rc) == 1
+        ]
+
+    def _inflow_cap(self) -> np.ndarray:
+        """A finite bound per slot on any flow of the meter block."""
+        fc, cfg, topo = self.fc, self.cfg, self.topo
         # No flow can exceed everything the house could draw or push at
         # once. Using that instead of +inf changes no solution, but it matters
         # when export pays exactly the import price: "import one more kWh and
@@ -514,89 +602,95 @@ class DWCoordinator:
                 factor /= topo.sm[at].eta_import
                 at = topo.parent[at]
             amp = max(amp, factor)
-        inf = 2.0 * amp * reach + 1.0
-        full = lambda v: np.broadcast_to(v, (n,)).astype(float)  # noqa: E731
+        return 2.0 * amp * reach + 1.0
+
+    def _add_root_blocks(self, root: str, inf: np.ndarray, blocks: list, rhs: np.ndarray) -> None:
+        """A grid connection's import, export and curtailment blocks."""
+        fc, dt = self.fc, self.dt
+        cfg, topo, n = self.cfg, self.topo, self.n
         zero = np.zeros(n)
-        blocks: list[tuple[list[tuple[int, float]], np.ndarray, np.ndarray]] = []
-        rhs = np.zeros(len(self.rows) * n)
+        r = self._row[root]
+        rg = root_grid(cfg, root)
+        buy, sell = tariff(cfg, fc, root)
+        # breach: a constant price per kWh beyond a limit, as grid_penalty
+        B = breach_price(rg, buy, sell) if rg.active else 0.0
+        imp_cap = np.minimum(rg.max_import_kw, inf) if rg.max_import_kw is not None else inf
+        exp_cap = np.minimum(rg.max_export_kw, inf) if rg.max_export_kw is not None else inf
+        if root == MAIN and self.export_ceiling is not None:
+            # a hard cap: no over-cap block below lets the master buy past it
+            exp_cap = np.minimum(exp_cap, self.export_ceiling)
+        blocks.append(([(r, +1.0)], buy * dt, _per_slot(imp_cap, n)))  # import
+        if rg.max_import_kw is not None:
+            blocks.append(([(r, +1.0)], (buy + B) * dt, _per_slot(inf, n)))  # over import cap
+        blocks.append(([(r, -1.0)], -sell * dt, _per_slot(exp_cap, n)))  # export
+        if rg.max_export_kw is not None:
+            # Past the limit, and past an export ceiling too, at the breach
+            # price: soft in the master, whose prices then lead to better
+            # plans than a hard cap's; a recovered plan past the ceiling
+            # scores infinite (`evaluate`) and is never published.
+            blocks.append(([(r, -1.0)], (B - sell) * dt, _per_slot(inf, n)))  # over export cap
+        pv = pv_on(fc, topo, root)
+        if rg.allow_curtailment and np.any(pv > 0):
+            blocks.append(([(r, -1.0)], zero, pv.copy()))  # curtail
+        rhs[r * n : (r + 1) * n] = self.d if root == MAIN else -pv
 
-        for root in topo.roots:
-            r = self._row[root]
-            rg = root_grid(cfg, root)
-            buy, sell = tariff(cfg, fc, root)
-            # breach: a constant price per kWh beyond a limit, as grid_penalty
-            B = breach_price(rg, buy, sell) if rg.active else 0.0
-            imp_cap = np.minimum(rg.max_import_kw, inf) if rg.max_import_kw is not None else inf
-            exp_cap = np.minimum(rg.max_export_kw, inf) if rg.max_export_kw is not None else inf
-            if root == MAIN and self.export_ceiling is not None:
-                # a hard cap: no over-cap block below lets the master buy past it
-                exp_cap = np.minimum(exp_cap, self.export_ceiling)
-            blocks.append(([(r, +1.0)], buy * dt, full(imp_cap)))  # import
-            if rg.max_import_kw is not None:
-                blocks.append(([(r, +1.0)], (buy + B) * dt, full(inf)))  # over import cap
-            blocks.append(([(r, -1.0)], -sell * dt, full(exp_cap)))  # export
-            if rg.max_export_kw is not None:
-                # Past the limit, and past an export ceiling too, at the breach
-                # price: soft in the master, whose prices then lead to better
-                # plans than a hard cap's; a recovered plan past the ceiling
-                # scores infinite (`evaluate`) and is never published.
-                blocks.append(([(r, -1.0)], (B - sell) * dt, full(inf)))  # over export cap
-            pv = pv_on(fc, topo, root)
-            if rg.allow_curtailment and np.any(pv > 0):
-                blocks.append(([(r, -1.0)], zero, pv.copy()))  # curtail
-            rhs[r * n : (r + 1) * n] = self.d if root == MAIN else -pv
-
-        Bn = breach_price(g, fc.buy, fc.sell)  # a rating is a limit even with no grid limit
-        # node -> the block indices of its link: (send within / past, take within / past)
-        self.link_blocks: dict[str, tuple[list[int], list[int]]] = {}
-        for node in topo.nodes:
-            sm = topo.sm[node]
-            r, up = self._row[node], self._row[topo.parent[node]]
-            out_cap, in_cap = sm.export_cap_dc, sm.import_cap_dc
-            sends, takes = [len(blocks)], []
+    def _add_node_blocks(
+        self, node: str, inf: np.ndarray, bn: float, blocks: list, rhs: np.ndarray
+    ) -> None:
+        """A node's link to its parent (both directions) and its clipped PV."""
+        g, fc, dt = self.cfg.grid, self.fc, self.dt
+        topo, n = self.topo, self.n
+        zero = np.zeros(n)
+        sm = topo.sm[node]
+        r, up = self._row[node], self._row[topo.parent[node]]
+        out_cap, in_cap = sm.export_cap_dc, sm.import_cap_dc
+        sends, takes = [len(blocks)], []
+        blocks.append(
+            ([(up, sm.eta_export), (r, -1.0)], zero, np.minimum(_per_slot(out_cap, n), inf))
+        )  # send
+        if np.isfinite(out_cap):
+            sends.append(len(blocks))
             blocks.append(
-                ([(up, sm.eta_export), (r, -1.0)], zero, np.minimum(full(out_cap), inf))
-            )  # send
-            if np.isfinite(out_cap):
-                sends.append(len(blocks))
-                blocks.append(
-                    ([(up, sm.eta_export), (r, -1.0)], full(Bn * dt), full(inf))
-                )  # past it
+                ([(up, sm.eta_export), (r, -1.0)], _per_slot(bn * dt, n), _per_slot(inf, n))
+            )  # past it
+        takes.append(len(blocks))
+        blocks.append(
+            ([(up, -1.0 / sm.eta_import), (r, 1.0)], zero, np.minimum(_per_slot(in_cap, n), inf))
+        )  # take
+        if np.isfinite(in_cap):
             takes.append(len(blocks))
             blocks.append(
-                ([(up, -1.0 / sm.eta_import), (r, 1.0)], zero, np.minimum(full(in_cap), inf))
-            )  # take
-            if np.isfinite(in_cap):
-                takes.append(len(blocks))
-                blocks.append(
-                    ([(up, -1.0 / sm.eta_import), (r, 1.0)], full(Bn * dt), full(inf))
-                )  # past it
-            self.link_blocks[node] = (sends, takes)
-            pv = pv_on(fc, topo, node)
-            if np.any(pv > 0):
-                # PV clipped on the bus: free; only what the rating forces,
-                # unless curtailment is allowed (then any of it)
-                clip = pv.copy() if g.allow_curtailment else np.maximum(pv - out_cap, 0.0)
-                blocks.append(([(r, -1.0)], zero, clip))
-            rhs[r * n : (r + 1) * n] = -pv
+                ([(up, -1.0 / sm.eta_import), (r, 1.0)], _per_slot(bn * dt, n), _per_slot(inf, n))
+            )  # past it
+        self.link_blocks[node] = (sends, takes)
+        pv = pv_on(fc, topo, node)
+        if np.any(pv > 0):
+            # PV clipped on the bus: free; only what the rating forces,
+            # unless curtailment is allowed (then any of it)
+            clip = pv.copy() if g.allow_curtailment else np.maximum(pv - out_cap, 0.0)
+            blocks.append(([(r, -1.0)], zero, clip))
+        rhs[r * n : (r + 1) * n] = -pv
 
-        for lim in cfg.set_limits:
-            # its row: imp - exp (+ over imp - over exp) = its members' total
-            r = self._row[f"set:{lim.name}"]
-            imp_cap = full(inf if lim.max_import_kw is None else np.minimum(lim.max_import_kw, inf))
-            exp_cap = full(inf if lim.max_export_kw is None else np.minimum(lim.max_export_kw, inf))
-            blocks.append(([(r, +1.0)], zero, imp_cap))
-            if lim.max_import_kw is not None:
-                blocks.append(([(r, +1.0)], full(Bn * dt), full(inf)))
-            blocks.append(([(r, -1.0)], zero, exp_cap))
-            if lim.max_export_kw is not None:
-                blocks.append(([(r, -1.0)], full(Bn * dt), full(inf)))
-        self.blocks = blocks
-        self.rhs_bal = rhs
-        # the main meter's own, as earlier releases exposed them: (coef, cost, upper)
-        self.meter_blocks = [
-            (rc[0][1], cost, up) for rc, cost, up in blocks if rc[0][0] == 0 and len(rc) == 1
-        ]
+    def _add_set_limit_blocks(
+        self, lim: SetLimit, inf: np.ndarray, bn: float, blocks: list
+    ) -> None:
+        """A set limit's row: its members' total within the limit, and beyond."""
+        dt, n = self.dt, self.n
+        zero = np.zeros(n)
+        # its row: imp - exp (+ over imp - over exp) = its members' total
+        r = self._row[f"set:{lim.name}"]
+        imp_cap = _per_slot(
+            inf if lim.max_import_kw is None else np.minimum(lim.max_import_kw, inf), n
+        )
+        exp_cap = _per_slot(
+            inf if lim.max_export_kw is None else np.minimum(lim.max_export_kw, inf), n
+        )
+        blocks.append(([(r, +1.0)], zero, imp_cap))
+        if lim.max_import_kw is not None:
+            blocks.append(([(r, +1.0)], _per_slot(bn * dt, n), _per_slot(inf, n)))
+        blocks.append(([(r, -1.0)], zero, exp_cap))
+        if lim.max_export_kw is not None:
+            blocks.append(([(r, -1.0)], _per_slot(bn * dt, n), _per_slot(inf, n)))
 
     # ---------------------------------------------------------------- solvers
     def _lp(
@@ -656,6 +750,71 @@ class DWCoordinator:
             raise RuntimeError(f"integer master failed: {res.message}")
         return res.x, res.fun
 
+    def _add_plan_columns(self, j: int, lp: tuple, integer: bool) -> int:
+        """Write every device's pooled plans from column `j` -> the next free one."""
+        c, mat, ub = lp
+        n, devs = self.n, self.devices
+        n_bal = n * len(self.rows)
+        for di, dev in enumerate(devs):
+            rows = self._rows_of(dev.key)
+            for col in dev.columns:
+                c[j] = col.cost
+                for row in rows:
+                    mat[row * n : (row + 1) * n, j] = -col.power.reshape(-1, 1)
+                mat[n_bal + di, j] = 1.0
+                # An aggregate an on/off device cannot run is fine for the LP
+                # (it is a point of the convex hull) but not for recovery.
+                ub[j] = 1.0 if (not integer or col.runnable or dev.modulating) else 0.0
+                j += 1
+        return j
+
+    def _add_battery(self, key: str, b: BatteryConfig, c0: int, row0: int, lp: tuple) -> None:
+        """One LP battery's bounds and rows: charge, discharge and SoE columns
+        from `c0`, its SoE-balance rows from `row0`."""
+        c, mat, rhs, lb, ub = lp
+        n, dt = self.n, self.dt
+        e0, s_at = c0 + n, c0 + 2 * n
+        ub[c0 : c0 + n] = b.p_charge_max_kw
+        ub[e0 : e0 + n] = b.p_discharge_max_kw
+        ub[s_at : s_at + n] = b.capacity_kwh
+        lb[s_at : s_at + n] = b.soe_floor_kwh
+        if key in self.soe_targets:
+            lb[s_at + n - 1] = ub[s_at + n - 1] = self.soe_targets[key]
+        t = np.arange(n)
+        for row in self._rows_of(key):  # its bus's row, and its set limits'
+            mat[row * n + t, c0 + t] = -1.0  # minus consumption
+            mat[row * n + t, e0 + t] = +1.0
+        r = row0 + t  # s[t+1] - s[t] - dt*eta_c*c + dt*e/eta_d = 0
+        mat[r, s_at + t] = 1.0
+        mat[r[1:], s_at + t[:-1]] = -1.0
+        mat[r, c0 + t] = -dt * b.eta_c
+        mat[r, e0 + t] = dt / b.eta_d
+        s0 = b.capacity_kwh * b.soc_initial_frac
+        rhs[r[0]] = s0
+        # terminal: bill the net depletion at the terminal price
+        c[s_at + n - 1] = -_pinned_price(b)
+
+    def _battery_plans(self, x: np.ndarray, batt_cols: list) -> dict[str, Column]:
+        """The LP batteries' plans, read out of the master's solution."""
+        n = self.n
+        out = {}
+        for key, b, c0, e0, s_at in batt_cols:
+            s0 = b.capacity_kwh * b.soc_initial_frac
+            traj = np.concatenate([[s0], x[s_at : s_at + n]])
+            out[key] = Column(
+                x[c0 : c0 + n] - x[e0 : e0 + n], traj, (s0 - traj[-1]) * _pinned_price(b), "lp"
+            )
+        return out
+
+    def _integer_groups(self, n_meter: int) -> list[np.ndarray]:
+        """The column indices that must be binary: one group per on/off device."""
+        groups, j = [], n_meter
+        for dev in self.devices:
+            if not dev.modulating:
+                groups.append(np.arange(j, j + len(dev.columns)))
+            j += len(dev.columns)
+        return groups
+
     @overload
     def solve_master(
         self, integer: Literal[False] = ..., time_limit: float = ..., node_limit: int = ...
@@ -668,7 +827,7 @@ class DWCoordinator:
         self, integer: bool = False, time_limit: float = 30.0, node_limit: int = 150
     ) -> tuple[float, np.ndarray, np.ndarray | None, np.ndarray | None, dict[str, Column]]:
         """Returns (value, column weights, meter duals, convexity duals, battery plans)."""
-        n, devs, dt = self.n, self.devices, self.dt
+        n, devs = self.n, self.devices
         # Rows: the coupling rows (every bus, then every set limit; n each),
         # the convexity rows, then the batteries' own rows.
         # The first two are the border that couples the rest.
@@ -699,69 +858,27 @@ class DWCoordinator:
             j += n
         for b, shut in getattr(self, "link_fix", {}).items():
             ub[b * n : (b + 1) * n][shut] = 0.0  # a link's direction, fixed for recovery
-        for di, dev in enumerate(devs):
-            rows = self._rows_of(dev.key)
-            for col in dev.columns:
-                c[j] = col.cost
-                for row in rows:
-                    A[row * n : (row + 1) * n, j] = -col.power.reshape(-1, 1)
-                A[n_bal + di, j] = 1.0
-                # An aggregate an on/off device cannot run is fine for the LP
-                # (it is a point of the convex hull) but not for recovery.
-                ub[j] = 1.0 if (not integer or col.runnable or dev.modulating) else 0.0
-                j += 1
+        j = self._add_plan_columns(j, (c, A, ub), integer)
         base_row = n_bal + len(devs)
         batt_cols: list[tuple[str, BatteryConfig, int, int, int]] = []
         for bi, (key, b) in enumerate(self.lp_batts):
             C0, E0, S0 = j, j + n, j + 2 * n
             j += 3 * n
             batt_cols.append((key, b, C0, E0, S0))
-            ub[C0 : C0 + n] = b.p_charge_max_kw
-            ub[E0 : E0 + n] = b.p_discharge_max_kw
-            ub[S0 : S0 + n] = b.capacity_kwh
-            lb[S0 : S0 + n] = b.soe_floor_kwh
-            if key in self.soe_targets:
-                lb[S0 + n - 1] = ub[S0 + n - 1] = self.soe_targets[key]
-            t = np.arange(n)
-            for row in self._rows_of(key):  # its bus's row, and its set limits'
-                A[row * n + t, C0 + t] = -1.0  # minus consumption
-                A[row * n + t, E0 + t] = +1.0
-            r = base_row + bi * n + t  # s[t+1] - s[t] - dt*eta_c*c + dt*e/eta_d = 0
-            A[r, S0 + t] = 1.0
-            A[r[1:], S0 + t[:-1]] = -1.0
-            A[r, C0 + t] = -dt * b.eta_c
-            A[r, E0 + t] = dt / b.eta_d
-            s0 = b.capacity_kwh * b.soc_initial_frac
-            rhs[r[0]] = s0
-            # terminal: bill the net depletion at the terminal price
-            c[S0 + n - 1] = -_pinned_price(b)
+            self._add_battery(key, b, C0, base_row + bi * n, (c, A, rhs, lb, ub))
 
         const = sum(
             _pinned_price(b) * b.capacity_kwh * b.soc_initial_frac for _, b in self.lp_batts
         )
         lam_sl = slice(n_meter, n_meter + n_cols)
 
-        def batt_plans(x: np.ndarray) -> dict[str, Column]:
-            out = {}
-            for key, b, C0, E0, S0 in batt_cols:
-                s0 = b.capacity_kwh * b.soc_initial_frac
-                traj = np.concatenate([[s0], x[S0 : S0 + n]])
-                out[key] = Column(
-                    x[C0 : C0 + n] - x[E0 : E0 + n], traj, (s0 - traj[-1]) * _pinned_price(b), "lp"
-                )
-            return out
-
         if integer:
-            groups, j = [], n_meter
-            for dev in devs:
-                if not dev.modulating:
-                    groups.append(np.arange(j, j + len(dev.columns)))
-                j += len(dev.columns)
+            groups = self._integer_groups(n_meter)
             # the meter + convexity rows are the border that couples the
             # batteries' otherwise independent row blocks
             x, fun = self._choose(c, A, rhs, lb, ub, groups, time_limit, node_limit, base_row)
             self._note_links(x)
-            return fun + const, x[lam_sl], None, None, batt_plans(x)
+            return fun + const, x[lam_sl], None, None, self._battery_plans(x, batt_cols)
 
         x, fun, duals = self._lp(c, A, rhs, lb, ub, border=base_row)
         self._note_links(x)
@@ -782,7 +899,33 @@ class DWCoordinator:
             key: duals[base_row + bi * n : base_row + (bi + 1) * n]
             for bi, (key, *_rest) in enumerate(batt_cols)
         }
-        return fun + const, x[lam_sl], pi, sigma, batt_plans(x)
+        return fun + const, x[lam_sl], pi, sigma, self._battery_plans(x, batt_cols)
+
+    def _tight_factor(self, node: str, t: int, red: np.ndarray, tol_r: float) -> float:
+        """The factor a tight link scales its node's step by, or 0."""
+        n, topo = self.n, self.topo
+        sends, takes = self.link_blocks[node]
+        sm = topo.sm[node]
+        if any(abs(red[b * n + t]) <= tol_r for b in sends):
+            return sm.eta_export
+        if any(abs(red[b * n + t]) <= tol_r for b in takes):
+            return 1.0 / sm.eta_import
+        return 0.0
+
+    def _moving_with(
+        self, node: str, t: int, red: np.ndarray, tol_r: float
+    ) -> list[tuple[int, float]]:
+        """(row, factor) for `node` and each node below it on tight links."""
+        n, topo = self.n, self.topo
+        at, stack = [(self._row[node] * n + t, 1.0)], [(node, 1.0)]
+        while stack:
+            b, fb = stack.pop()
+            for ch in topo.children[b]:
+                f_ch = self._tight_factor(ch, t, red, tol_r) * fb
+                if f_ch:
+                    at.append((self._row[ch] * n + t, f_ch))
+                    stack.append((ch, f_ch))
+        return at
 
     def _center_duals(
         self,
@@ -824,76 +967,21 @@ class DWCoordinator:
         rows, cols, vals = rows[order], cols[order], vals[order]
         start = np.searchsorted(rows, np.arange(A.shape[0] + 1))
         tol_r = 1e-7
-        tol_x = 1e-6 * (
-            1.0
-            + np.minimum(
-                np.abs(np.where(np.isfinite(lb), lb, 0.0)),
-                np.abs(np.where(np.isfinite(ub), ub, 0.0)),
-            )
-        )
-        free = ub - lb > tol_x
-        # +1: holds at its lower bound (keep red >= 0), -1: at its upper
-        # (keep red <= 0), 0: strictly between (pins every row it is in)
-        side = np.where(
-            red > tol_r,
-            1,
-            np.where(
-                red < -tol_r, -1, np.where(x - lb <= tol_x, 1, np.where(ub - x <= tol_x, -1, 0))
-            ),
-        )
-
-        def tight(node: str, t: int) -> float:
-            """The factor a tight link scales its node's step by, or 0."""
-            sends, takes = self.link_blocks[node]
-            sm = topo.sm[node]
-            if any(abs(red[b * n + t]) <= tol_r for b in sends):
-                return sm.eta_export
-            if any(abs(red[b * n + t]) <= tol_r for b in takes):
-                return 1.0 / sm.eta_import
-            return 0.0
-
-        def move(at: list[tuple[int, float]], target: float) -> None:
-            """Shift y[i] by f * d for each (i, f): d toward target - y[at[0]]."""
-            k = np.concatenate([np.arange(start[i], start[i + 1]) for i, _ in at])
-            f = np.concatenate([np.full(start[i + 1] - start[i], fi) for i, fi in at])
-            J, inv = np.unique(cols[k], return_inverse=True)
-            a = np.bincount(inv, weights=vals[k] * f, minlength=len(J))
-            on = free[J] & (np.abs(a) > 1e-12)
-            J, a = J[on], a[on]
-            s = side[J]
-            if np.any(s == 0):
-                return
-            r = red[J]
-            # red_j - a_j * d keeps its sign: a bound on d from each
-            bound = np.where(s > 0, np.maximum(r, 0.0), np.minimum(r, 0.0)) / a
-            upper = (s > 0) == (a > 0)
-            hi = float(np.min(bound[upper], initial=np.inf))
-            lo = float(np.max(bound[~upper], initial=-np.inf))
-            d = min(max(target - y[at[0][0]], min(lo, 0.0)), max(hi, 0.0))
-            if d != 0.0:
-                for i, fi in at:
-                    y[i] += fi * d
-                red[J] -= a * d
+        free, side = _dual_sides(x, lb, ub, red, tol_r)
+        system = _DualSystem(y, red, cols, vals, start, free, side)
 
         for node in reversed(topo.order):  # parents first
             sm = topo.sm[node]
             me, up = self._row[node] * n, self._row[topo.parent[node]] * n
             for t in range(n):
-                at, stack = [(me + t, 1.0)], [(node, 1.0)]
-                while stack:
-                    b, fb = stack.pop()
-                    for ch in topo.children[b]:
-                        f_ch = tight(ch, t) * fb
-                        if f_ch:
-                            at.append((self._row[ch] * n + t, f_ch))
-                            stack.append((ch, f_ch))
+                at = self._moving_with(node, t, red, tol_r)
                 p = y[up + t]
                 band = sorted((sm.eta_export * p, p / sm.eta_import))
-                move(at, min(max(y[me + t], band[0]), band[1]))
+                system.move(at, min(max(y[me + t], band[0]), band[1]))
         for lim in self.cfg.set_limits:
             me = self._row[f"set:{lim.name}"] * n
             for t in range(n):
-                move([(me + t, 1.0)], 0.0)
+                system.move([(me + t, 1.0)], 0.0)
         return y
 
     def split_weights(self, lam: np.ndarray) -> dict[str, np.ndarray]:
@@ -1076,6 +1164,20 @@ class DWCoordinator:
         self.link_fix = fix
         return fixed
 
+    def _pick(self, dev: Device, w: np.ndarray) -> Column:
+        """The one plan `dev` runs, given its pool's weights."""
+        if dev.modulating and np.sum(w > 1e-6) > 1:
+            return self.blend_plan(dev, w)
+        runnable = np.array([wi if c.runnable else -1.0 for wi, c in zip(w, dev.columns)])
+        k = int(np.argmax(runnable))
+        if dev.modulating and dev.columns[k].source == "aggregate":
+            # an aggregate carries an averaged trajectory: take it as one
+            # blend, so the plan is scored as it would run
+            one = np.zeros(len(dev.columns))
+            one[k] = 1.0
+            return self.blend_plan(dev, one)
+        return dev.columns[k]
+
     def recover(
         self,
         integer: str,
@@ -1092,19 +1194,6 @@ class DWCoordinator:
         (the relaxed master's), batteries as the master left them.
         """
 
-        def pick(dev: Device, w: np.ndarray) -> Column:
-            if dev.modulating and np.sum(w > 1e-6) > 1:
-                return self.blend_plan(dev, w)
-            runnable = np.array([wi if c.runnable else -1.0 for wi, c in zip(w, dev.columns)])
-            k = int(np.argmax(runnable))
-            if dev.modulating and dev.columns[k].source == "aggregate":
-                # an aggregate carries an averaged trajectory: take it as one
-                # blend, so the plan is scored as it would run
-                one = np.zeros(len(dev.columns))
-                one[k] = 1.0
-                return self.blend_plan(dev, one)
-            return dev.columns[k]
-
         if integer == "milp":
             try:
                 _, lam_int, _, _, bplans_int = self.solve_master(
@@ -1116,13 +1205,13 @@ class DWCoordinator:
                 integer, lam_int = "maxweight", None
         if integer == "milp" and lam_int is not None:
             w_int = self.split_weights(lam_int)
-            plan = {d.key: pick(d, w_int[d.key]) for d in self.devices}
+            plan = {d.key: self._pick(d, w_int[d.key]) for d in self.devices}
             plan.update(bplans_int)
         else:
             if weights is None or bplans is None:
                 _, lam, _, _, bplans = self.solve_master()
                 weights = self.split_weights(lam)
-            plan = {d.key: pick(d, weights[d.key]) for d in self.devices}
+            plan = {d.key: self._pick(d, weights[d.key]) for d in self.devices}
             plan.update(bplans)
         return plan
 
@@ -1205,17 +1294,9 @@ class DWCoordinator:
         except RuntimeError:
             return
         w_int = self.split_weights(lam_int)
-        onoff = lambda d: bool(getattr(d.cfg, "onoff", not d.modulating))  # noqa: E731
-        fixed = {d.key for d in self.devices if onoff(d)}
-        if not fixed or len(fixed) == len(self.devices):
+        fixed = self._fix_onoff(w_int)
+        if not fixed:
             return
-        for d in self.devices:
-            if d.key in fixed:
-                runnable = np.array(
-                    [wi if c.runnable else -1.0 for wi, c in zip(w_int[d.key], d.columns)]
-                )
-                d.columns = [d.columns[int(np.argmax(runnable))]]
-        dt = self.dt
         for k in range(iters):
             rmp, lam, pi, _, bplans = self.solve_master()
             weights = self.split_weights(lam)
@@ -1224,11 +1305,7 @@ class DWCoordinator:
             added = 0
             for d in self.devices:
                 if d.key not in fixed:
-                    added += d.add(self.price_oracle(d, self.price_of(pi, d) / dt))
-                    if heuristic_columns:
-                        others = {k: v for k, v in powers.items() if k != d.key}
-                        added += d.add(self.load_aware_oracle(d, others, self.price_of(pi, d) / dt))
-                        added += self._add_contained(d, self.price_of(pi, d) / dt)
+                    added += self._price_free(d, pi, powers, heuristic_columns)
             history.append(
                 {
                     "iter": f"dive {k + 1}",
@@ -1243,6 +1320,35 @@ class DWCoordinator:
             if added == 0:
                 break
 
+    def _price_free(self, d: Device, pi: np.ndarray, powers: dict, heuristic_columns: bool) -> int:
+        """Price one unfixed device in a dive round -> how many plans were new."""
+        dt = self.dt
+        added = 0
+        added += d.add(self.price_oracle(d, self.price_of(pi, d) / dt))
+        if heuristic_columns:
+            others = {k: v for k, v in powers.items() if k != d.key}
+            added += d.add(self.load_aware_oracle(d, others, self.price_of(pi, d) / dt))
+            added += self._add_contained(d, self.price_of(pi, d) / dt)
+        return added
+
+    def _fix_onoff(self, w_int: dict[str, np.ndarray]) -> set[str]:
+        """Cut each on/off device's pool to its heaviest runnable plan in `w_int`.
+
+        Returns the keys fixed: none, with every pool left alone, if every
+        device or none is on/off.
+        """
+        onoff = lambda d: bool(getattr(d.cfg, "onoff", not d.modulating))  # noqa: E731
+        fixed = {d.key for d in self.devices if onoff(d)}
+        if not fixed or len(fixed) == len(self.devices):
+            return set()
+        for d in self.devices:
+            if d.key in fixed:
+                runnable = np.array(
+                    [wi if c.runnable else -1.0 for wi, c in zip(w_int[d.key], d.columns)]
+                )
+                d.columns = [d.columns[int(np.argmax(runnable))]]
+        return fixed
+
     def extra_price_points(
         self, pi: np.ndarray, center: np.ndarray | None, it: int
     ) -> list[np.ndarray]:
@@ -1254,12 +1360,194 @@ class DWCoordinator:
         """
         return []
 
+    def _prune_pool(self, weights: dict[str, np.ndarray], it: int) -> None:
+        """Bounded memory: a column the master gives zero weight is not needed
+        to represent the current solution, only (maybe) a later one. Keep the
+        support (at most rows-many, by LP basis theory) plus last iteration's
+        proposals, drop the rest. `weights` is cut down to match."""
+        for dev in self.devices:
+            w = weights[dev.key]
+            keep = [c for c, wi in zip(dev.columns, w) if wi > 1e-9 or c.born >= it - 1]
+            weights[dev.key] = np.array(
+                [wi for c, wi in zip(dev.columns, w) if wi > 1e-9 or c.born >= it - 1]
+            )
+            dev.columns = keep
+        self.peak_pool = max(
+            getattr(self, "peak_pool", 0), sum(len(d.columns) for d in self.devices)
+        )
+
+    def _snapshot(
+        self,
+        integer: str,
+        weights: dict[str, np.ndarray],
+        bplans: dict[str, Column],
+        best_plan_val: float,
+        incumbent: dict[str, Column] | None,
+    ) -> tuple[dict, float, dict[str, Column] | None]:
+        """-> (log entry, best plan value, best plan) after recovering now."""
+        # quick: a few nodes only - the incumbent keeps the best anyway
+        snap_plan = self.recover(integer, weights, bplans, time_limit=0.5, node_limit=6)
+        pp = self.parts(snap_plan)
+        # its score, the export ceiling applied, as the final plan's is
+        value = self.score(snap_plan)
+        if value < best_plan_val:
+            best_plan_val, incumbent = value, dict(snap_plan)
+        anytime_rec = {
+            "plan_value": value,
+            "plan_parts": pp,
+            "best_plan": best_plan_val,
+        }
+        return anytime_rec, best_plan_val, incumbent
+
+    def _price_points(
+        self, pi: np.ndarray, center: np.ndarray | None, smooth: float, it: int
+    ) -> list[np.ndarray]:
+        """Price at the master's dual, and (Wentges) at a point pulled toward
+        the best-bound centre. Both give valid columns AND valid bounds."""
+        points = [pi]
+        if np.max(np.abs(self._shown(pi) - pi), initial=0.0) > 1e-9:
+            points.append(self._shown(pi))
+        if center is not None and smooth > 0:
+            points.append(smooth * center + (1 - smooth) * pi)
+        points.extend(self.extra_price_points(pi, center, it))
+        return points
+
+    def _price_at(self, p: np.ndarray) -> tuple[int, dict[str, Column], bool]:
+        """Ask every device its best plan at `p` -> (new plans, best per
+        device, whether every answer was exact)."""
+        dt, added = self.dt, 0
+        best = {}
+        exact = True
+        for dev in self.devices:
+            q = self.price_of(p, dev)
+            col = self.price_oracle(dev, q / dt)
+            # A participant's answer is the exact pricing oracle only up
+            # to its own solver's tolerance: a pool column can undercut
+            # it. Take the min over both, so the
+            # bound never exceeds the master; record the shortfall,
+            # because it is how far the certificate itself can be off.
+            pool_best = min(dev.columns, key=lambda c: c.cost + q @ c.power)
+            shortfall = (col.cost + q @ col.power) - (pool_best.cost + q @ pool_best.power)
+            self.pricing_error = max(getattr(self, "pricing_error", 0.0), float(shortfall))
+            best[dev.key] = col if shortfall <= 0 else pool_best
+            exact = exact and col.exact
+
+            added += dev.add(col)
+        return added, best, exact
+
+    def _bound_at(self, p: np.ndarray, best: dict[str, Column]) -> float:
+        """The Lagrangian bound at `p`."""
+        return self.lagrangian_lp(p, best) if self.lp_batts else self.lagrangian(p, best)
+
+    def _note_price(self, p: np.ndarray, priced: list[np.ndarray]) -> None:
+        """Remember a price that proved a bound, to re-state it at the end."""
+        priced.append(p.copy())
+        self._priced.append(p.copy())
+        self._seen_min.append(
+            {
+                d.key: min(c.cost + float(self.price_of(p, d) @ c.power) for c in d.columns)
+                for d in self.devices
+            }
+        )
+
+    def _heuristic_round(
+        self, mix: dict[str, np.ndarray], bplans: dict[str, Column], pi: np.ndarray
+    ) -> int:
+        """Each device's best response to the rest -> how many plans were new."""
+        dt, added = self.dt, 0
+        powers = {**mix, **{k: c.power for k, c in bplans.items()}}
+        for dev in self.devices:
+            others = {k: v for k, v in powers.items() if k != dev.key}
+            added += dev.add(self.load_aware_oracle(dev, others, self.price_of(pi, dev) / dt))
+            added += self._add_contained(dev, self.price_of(pi, dev) / dt)
+        return added
+
+    def _final_bound(self, priced: list[np.ndarray]) -> float:
+        """The best bound over every priced point, against the final pool."""
+        best_lb = -np.inf
+        for i, p in enumerate(priced):
+            best = {}
+            for d in self.devices:
+                # a stand-in column carrying the minimum value at this price
+                v = min(
+                    self._seen_min[i][d.key],
+                    min(c.cost + float(self.price_of(p, d) @ c.power) for c in d.columns),
+                )
+                best[d.key] = Column(np.zeros(self.n), np.zeros(self.n + 1), v, "min")
+            lb = self._bound_at(p, best)
+            best_lb = max(best_lb, lb)
+        return best_lb
+
+    def _recover_primal(
+        self, integer: str, weights: dict[str, np.ndarray], bplans: dict[str, Column]
+    ) -> dict[str, Column]:
+        """An implementable plan from the final pool, links and repairs applied."""
+        for dev in self.devices:
+            dev.stamp = -1  # anything added from here on is polish's
+        plan = self.recover(integer, weights, bplans)
+        # A lossy link used both ways in a slot is no plan a converter can run:
+        # fix those directions and recover again (the bound is unaffected).
+        for _ in range(5):
+            if not self._fix_directions():
+                break
+            _, lam_f, _, _, bplans_f = self.solve_master()
+            plan = self.recover(integer, self.split_weights(lam_f), bplans_f)
+        self.link_fix = {}
+        plan = self._repair(plan, integer)
+        return plan
+
+    def _price_round(
+        self,
+        points: list[np.ndarray],
+        priced: list[np.ndarray],
+        best_lb: float,
+        center: np.ndarray | None,
+    ) -> tuple[int, float, np.ndarray | None]:
+        """Price at every point -> (new plans, best bound, its prices)."""
+        added = 0
+        for p in points:
+            new, best, exact = self._price_at(p)
+            added += new
+            if not exact:
+                # a participant's solve failed here: its stand-in is a plan,
+                # not its optimum, so this price proves no bound
+                continue
+            lb = self._bound_at(p, best)
+            self._note_price(p, priced)
+            if lb > best_lb:
+                best_lb, center = lb, p.copy()
+        return added, best_lb, center
+
+    def _final_plan(
+        self,
+        integer: str,
+        weights: dict[str, np.ndarray],
+        bplans: dict[str, Column],
+        polish: bool,
+        incumbent: dict[str, Column] | None,
+        best_plan_val: float,
+    ) -> tuple[dict[str, Column], float, bool]:
+        """-> (plan, its value, whether it is an earlier iteration's)."""
+        # ---- primal recovery -------------------------------------------------
+        # A modulating device keeps its blend (continuous weights in the MILP
+        # too); everything else is rounded to one plan.
+        plan = self._recover_primal(integer, weights, bplans)
+        upper = self.score(plan)
+        if polish:
+            plan, upper = self.polish(plan)
+        # Keep the incumbent. Recovery from the final pool is a heuristic
+        # (exactly so for "maxweight"), and can return a worse plan than one
+        # already seen: measured 1.168 returned against 0.637 at iteration 2.
+        if incumbent is not None and best_plan_val < upper - 1e-9:
+            return incumbent, best_plan_val, True
+        return plan, upper, False
+
     # ------------------------------------------------------------------ run
     def run(
         self,
         max_iter: int = 40,
         gap_tol: float = 1e-3,
-        smoothing: float | str = "auto",  # "auto": 0.8 if a plain battery bids plans, else 0.5
+        smoothing: float | str = "auto",  # "auto": 0.5
         heuristic_columns: bool = True,
         integer: str = "milp",  # milp | maxweight
         polish: bool = True,
@@ -1282,16 +1570,11 @@ class DWCoordinator:
         # (None where not known yet); (-1, max_iter) when finishing
     ) -> DWResult:
         t0 = time.perf_counter()
-        # "auto": a plain battery that bids plans (batteries off the LP)
-        # converges slowly - its optimum lies inside its polytope, which the
-        # master rebuilds one plan at a time. Keeping every plan and pricing
-        # nearer the best-bound prices closed the gap 0.12 -> 0.015 and
-        # 0.25 -> 0.029 in 45 iterations. Otherwise the
-        # bounded pool and the lighter smoothing are as good and leaner.
-        bidding_battery = False  # batteries are held in the master
+        # Batteries are held in the master, so "auto" takes the bounded pool and
+        # the lighter smoothing: as good as the alternatives and leaner.
         if pool == "auto":
-            pool = "full" if bidding_battery else "active"
-        smooth = (0.8 if bidding_battery else 0.5) if smoothing == "auto" else float(smoothing)
+            pool = "active"
+        smooth = 0.5 if smoothing == "auto" else float(smoothing)
         self.pool_used, self.smoothing_used = pool, smooth
         self.seed()
         dt = self.dt
@@ -1313,92 +1596,25 @@ class DWCoordinator:
             weights = self.split_weights(lam)
             mix = self.mixed_power(weights)
             if pool == "active":
-                # Bounded memory: a column the master gives zero weight is not
-                # needed to represent the current solution, only (maybe) a
-                # later one. Keep the support (at most rows-many, by LP basis
-                # theory) plus last iteration's proposals, drop the rest.
-                for dev in self.devices:
-                    w = weights[dev.key]
-                    keep = [c for c, wi in zip(dev.columns, w) if wi > 1e-9 or c.born >= it - 1]
-                    weights[dev.key] = np.array(
-                        [wi for c, wi in zip(dev.columns, w) if wi > 1e-9 or c.born >= it - 1]
-                    )
-                    dev.columns = keep
-                self.peak_pool = max(
-                    getattr(self, "peak_pool", 0), sum(len(d.columns) for d in self.devices)
-                )
+                self._prune_pool(weights, it)
             for dev in self.devices:
                 dev.stamp = it
 
             # "If we stopped now": recover from the pool as it stands. Costs a
             # small MILP per iteration, so only when asked.
-            anytime_rec = {}
+            anytime_rec: dict = {}
             if anytime:
-                # quick: a few nodes only - the incumbent keeps the best anyway
-                snap_plan = self.recover(integer, weights, bplans, time_limit=0.5, node_limit=6)
-                pp = self.parts(snap_plan)
-                # its score, the export ceiling applied, as the final plan's is
-                value = self.score(snap_plan)
-                if value < best_plan_val:
-                    best_plan_val, incumbent = value, dict(snap_plan)
-                anytime_rec = {
-                    "plan_value": value,
-                    "plan_parts": pp,
-                    "best_plan": best_plan_val,
-                }
+                anytime_rec, best_plan_val, incumbent = self._snapshot(
+                    integer, weights, bplans, best_plan_val, incumbent
+                )
 
             # Price at the master's dual, and (Wentges) at a point pulled toward
             # the best-bound centre. Both give valid columns AND valid bounds.
-            points = [pi]
-            if np.max(np.abs(self._shown(pi) - pi), initial=0.0) > 1e-9:
-                points.append(self._shown(pi))
-            if center is not None and smooth > 0:
-                points.append(smooth * center + (1 - smooth) * pi)
-            points.extend(self.extra_price_points(pi, center, it))
-
-            added = 0
-            for p in points:
-                best = {}
-                exact = True
-                for dev in self.devices:
-                    q = self.price_of(p, dev)
-                    col = self.price_oracle(dev, q / dt)
-                    # A participant's answer is the exact pricing oracle only up
-                    # to its own solver's tolerance: a pool column can undercut
-                    # it. Take the min over both, so the
-                    # bound never exceeds the master; record the shortfall,
-                    # because it is how far the certificate itself can be off.
-                    pool_best = min(dev.columns, key=lambda c: c.cost + q @ c.power)
-                    shortfall = (col.cost + q @ col.power) - (pool_best.cost + q @ pool_best.power)
-                    self.pricing_error = max(getattr(self, "pricing_error", 0.0), float(shortfall))
-                    best[dev.key] = col if shortfall <= 0 else pool_best
-                    exact = exact and col.exact
-
-                    added += dev.add(col)
-                if not exact:
-                    # a participant's solve failed here: its stand-in is a plan,
-                    # not its optimum, so this price proves no bound
-                    continue
-                lb = self.lagrangian_lp(p, best) if self.lp_batts else self.lagrangian(p, best)
-                priced.append(p.copy())
-                self._priced.append(p.copy())
-                self._seen_min.append(
-                    {
-                        d.key: min(c.cost + float(self.price_of(p, d) @ c.power) for c in d.columns)
-                        for d in self.devices
-                    }
-                )
-                if lb > best_lb:
-                    best_lb, center = lb, p.copy()
+            points = self._price_points(pi, center, smooth, it)
+            added, best_lb, center = self._price_round(points, priced, best_lb, center)
 
             if heuristic_columns:
-                powers = {**mix, **{k: c.power for k, c in bplans.items()}}
-                for dev in self.devices:
-                    others = {k: v for k, v in powers.items() if k != dev.key}
-                    added += dev.add(
-                        self.load_aware_oracle(dev, others, self.price_of(pi, dev) / dt)
-                    )
-                    added += self._add_contained(dev, self.price_of(pi, dev) / dt)
+                added += self._heuristic_round(mix, bplans, pi)
 
             gap = rmp - best_lb
             history.append(
@@ -1448,46 +1664,14 @@ class DWCoordinator:
         # ordering holds. What remains unguarded is a plan no participant
         # proposed that beats its answer - its own solver's tolerance (see
         # pricing_error).
-        best_lb = -np.inf
-        for i, p in enumerate(priced):
-            best = {}
-            for d in self.devices:
-                # a stand-in column carrying the minimum value at this price
-                v = min(
-                    self._seen_min[i][d.key],
-                    min(c.cost + float(self.price_of(p, d) @ c.power) for c in d.columns),
-                )
-                best[d.key] = Column(np.zeros(self.n), np.zeros(self.n + 1), v, "min")
-            lb = self.lagrangian_lp(p, best) if self.lp_batts else self.lagrangian(p, best)
-            best_lb = max(best_lb, lb)
+        best_lb = self._final_bound(priced)
         weights = self.split_weights(lam)
         frac = sum(int(np.sum(w > 1e-6) > 1) for w in weights.values())
         relaxed_view = None
 
-        # ---- primal recovery -------------------------------------------------
-        # A modulating device keeps its blend (continuous weights in the MILP
-        # too); everything else is rounded to one plan.
-        for dev in self.devices:
-            dev.stamp = -1  # anything added from here on is polish's
-        plan = self.recover(integer, weights, bplans)
-        # A lossy link used both ways in a slot is no plan a converter can run:
-        # fix those directions and recover again (the bound is unaffected).
-        for _ in range(5):
-            if not self._fix_directions():
-                break
-            _, lam_f, _, _, bplans_f = self.solve_master()
-            plan = self.recover(integer, self.split_weights(lam_f), bplans_f)
-        self.link_fix = {}
-        plan = self._repair(plan, integer)
-        upper = self.score(plan)
-        if polish:
-            plan, upper = self.polish(plan)
-        # Keep the incumbent. Recovery from the final pool is a heuristic
-        # (exactly so for "maxweight"), and can return a worse plan than one
-        # already seen: measured 1.168 returned against 0.637 at iteration 2.
-        incumbent_used = False
-        if incumbent is not None and best_plan_val < upper - 1e-9:
-            plan, upper, incumbent_used = incumbent, best_plan_val, True
+        plan, upper, incumbent_used = self._final_plan(
+            integer, weights, bplans, polish, incumbent, best_plan_val
+        )
 
         return DWResult(
             upper=upper,
