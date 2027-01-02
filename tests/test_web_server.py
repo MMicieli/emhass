@@ -1645,11 +1645,14 @@ class TestNoRestartByRequestCount(unittest.TestCase):
             cfg = Config()
             cfg.set("max_requests", conf["max_requests"])
             cfg.set("max_requests_jitter", conf["max_requests_jitter"])
+            cfg.set("forwarded_allow_ips", conf["forwarded_allow_ips"])
             cfg.set("worker_tmp_dir", tmp)
             worker = UvicornWorker(1, os.getpid(), [], None, 30, cfg, cfg.logger_class(cfg))
             try:
                 # uvicorn stops a worker once its request count reaches this
                 self.assertEqual(worker.config.limit_max_requests, sys.maxsize)
+                # the worker must hand the empty trust list on, not leave uvicorn's default
+                self.assertEqual(worker.config.forwarded_allow_ips, [])
             finally:
                 worker.tmp.close()
 
