@@ -56,10 +56,8 @@ class GuardBase(AuthSupportBase):
         for name in (ALLOWED_HOSTS, FRAME_ANCESTORS):
             os.environ.pop(name, None)
         if browser_guard is not None:
-            browser_guard._options.clear()
-            self.addCleanup(browser_guard._refusals.update, dict(browser_guard._refusals))
-            browser_guard._refusals.update(count=0, since=None)
-            self.addCleanup(browser_guard._options.clear)
+            self.enterContext(mock.patch.dict(browser_guard._options, clear=True))
+            self.enterContext(mock.patch.dict(browser_guard._refusals, count=0, since=None))
 
     def auth_off(self):
         os.environ[api_auth.DISABLE_ENV] = "true"
@@ -1517,7 +1515,7 @@ class TestVaryIsMerged(unittest.IsolatedAsyncioTestCase):
         self.enterContext(mock.patch.dict(os.environ, {FRAME_ANCESTORS: "same-host"}))
         for name in (ALLOWED_HOSTS, api_auth.DISABLE_ENV):
             os.environ.pop(name, None)
-        browser_guard._options.clear()
+        self.enterContext(mock.patch.dict(browser_guard._options, clear=True))
         self.app = Quart("vary_guard_test")
         browser_guard.install(self.app)
 

@@ -31,7 +31,7 @@ class TestBasesRestoreState(unittest.TestCase):
             with (
                 self.subTest(base=base.__name__, stage=stage),
                 patch.dict(os.environ),
-                patch.dict(browser_guard._options, clear=True),
+                patch.dict(browser_guard._options, {"EARLIER": "1"}, clear=True),
                 patch.dict(browser_guard._refusals),
             ):
                 folders = []
