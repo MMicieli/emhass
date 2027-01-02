@@ -155,24 +155,6 @@ def test_lp_stop_reason(err, mu, best_err, expected):
 # ---------------------------------------------------------------- loop control
 
 
-@pytest.mark.parametrize(
-    "converged, stall, added, expected",
-    [
-        (True, (1, 5), 0, "converged"),
-        (False, (2, 2), 0, "stalled"),
-        (False, (0, 50), 1, None),
-        (False, (2, 1), 0, "no new proposals"),
-    ],
-)
-def test_why_the_pricing_loop_stops(converged, stall, added, expected):
-    assert master._finished(converged, stall, added) == expected
-
-
-def test_a_fall_within_tolerance_still_counts_as_flat():
-    assert master._track_flat(100.0 - 5e-5, 100.0, 1) == (100.0, 2)
-    assert master._track_flat(100.0 - 2e-4, 100.0, 1) == (100.0 - 2e-4, 0)
-
-
 def test_progress_is_called_at_start_end_and_finish():
     calls = []
     res = _coordinator(Stub("a")).run(max_iter=1, progress=lambda *a: calls.append(a))

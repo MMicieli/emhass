@@ -176,52 +176,9 @@ class DWResult:
     limit_prices: dict[str, np.ndarray] = field(default_factory=dict)
 
 
-def _expired(max_seconds: float | None, t0: float) -> bool:
-    return max_seconds is not None and time.perf_counter() - t0 > max_seconds
-
-
-def _track_flat(rmp: float, best_rmp: float, flat: int) -> tuple[float, int]:
-    """-> (lowest master value, iterations since it last fell)."""
-    if rmp < best_rmp - 1e-6 * max(1.0, abs(rmp)):
-        return rmp, 0
-    return best_rmp, flat + 1
-
-
-def _tell(progress: Callable[..., None] | None, it: int, max_iter: int, *values: float) -> None:
-    """Call `progress`, if given; values not yet finite are passed as None."""
-    if progress is not None:
-        progress(it, max_iter, *map(_finite_or_none, values))
-
-
-def _print_iteration(entry: dict) -> None:
-    print(
-        f"  it {entry['iter']:2d}  rmp {entry['rmp']:9.4f}  lb {entry['lb']:9.4f}"
-        f"  gap {entry['gap']:8.4f}  cols {entry['columns']}"
-    )
-
-
-def _finished(converged: bool, stall: tuple[int, int], added: int) -> str | None:
-    """Why the pricing loop should stop after this iteration, or None.
-
-    `stall`: (iterations allowed without a fall, 0 for no limit; iterations flat).
-    """
-    if converged:
-        return "converged"
-    limit, flat = stall
-    if limit and flat >= limit:
-        return "stalled"
-    if added == 0:
-        return "no new proposals"
-    return None
-
-
 def _per_slot(v, n: int) -> np.ndarray:
     """`v` (a scalar or one value per slot) as `n` floats."""
     return np.broadcast_to(v, (n,)).astype(float)
-
-
-def _finite_or_none(v) -> float | None:
-    return float(v) if np.isfinite(v) else None
 
 
 def _dual_sides(
@@ -1403,13 +1360,6 @@ class DWCoordinator:
         """
         return []
 
-    def _tidy_pool(self, weights: dict[str, np.ndarray], pool: str, it: int) -> None:
-        """Prune an "active" pool, then stamp the columns this iteration adds."""
-        if pool == "active":
-            self._prune_pool(weights, it)
-        for dev in self.devices:
-            dev.stamp = it
-
     def _prune_pool(self, weights: dict[str, np.ndarray], it: int) -> None:
         """Bounded memory: a column the master gives zero weight is not needed
         to represent the current solution, only (maybe) a later one. Keep the
@@ -1637,14 +1587,18 @@ class DWCoordinator:
         best_rmp, flat = np.inf, 0
         incumbent = None  # best runnable plan seen at any iteration
         for it in range(1, max_iter + 1):
-            if _expired(max_seconds, t0):
+            if max_seconds is not None and time.perf_counter() - t0 > max_seconds:
                 stop_reason = "time limit"
                 break
-            _tell(progress, it, max_iter)
+            if progress is not None:
+                progress(it, max_iter)
             rmp, lam, pi, _sigma, bplans = self.solve_master()
             weights = self.split_weights(lam)
             mix = self.mixed_power(weights)
-            self._tidy_pool(weights, pool, it)
+            if pool == "active":
+                self._prune_pool(weights, it)
+            for dev in self.devices:
+                dev.stamp = it
 
             # "If we stopped now": recover from the pool as it stands. Costs a
             # small MILP per iteration, so only when asked.
@@ -1676,17 +1630,30 @@ class DWCoordinator:
                 }
             )
             if verbose:
-                _print_iteration(history[-1])
-            _tell(progress, it, max_iter, rmp, best_lb, best_plan_val)
-            best_rmp, flat = _track_flat(rmp, best_rmp, flat)
-            done = _finished(gap <= gap_tol * max(1.0, abs(rmp)), (stall, flat), added)
-            if done:
-                stop_reason = done
+                print(
+                    f"  it {it:2d}  rmp {rmp:9.4f}  lb {best_lb:9.4f}  gap {gap:8.4f}  cols {history[-1]['columns']}"
+                )
+            if progress is not None:
+                fin = lambda v: float(v) if np.isfinite(v) else None  # noqa: E731
+                progress(it, max_iter, fin(rmp), fin(best_lb), fin(best_plan_val))
+            if gap <= gap_tol * max(1.0, abs(rmp)):
+                stop_reason = "converged"
+                break
+            if rmp < best_rmp - 1e-6 * max(1.0, abs(rmp)):
+                best_rmp, flat = rmp, 0
+            else:
+                flat += 1
+            if stall and flat >= stall:
+                stop_reason = "stalled"
+                break
+            if added == 0:
+                stop_reason = "no new proposals"
                 break
 
         if dive and stop_reason != "time limit":
             self._dive(dive, heuristic_columns, history, t0)
-        _tell(progress, -1, max_iter)
+        if progress is not None:
+            progress(-1, max_iter)
         relaxed, lam, pi, _, bplans = self.solve_master()
         shown = self._shown(pi)  # before recovery solves the master again
 
