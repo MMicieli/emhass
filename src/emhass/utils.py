@@ -28,8 +28,8 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import aiofiles
 import aiohttp
+import meteorjson as orjson
 import numpy as np
-import orjson
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
@@ -63,6 +63,7 @@ from emhass.coordinator.site import (
     site_problem,
     site_token_secret_usable,
 )
+from emhass.scheduler import schedule_faults
 
 if TYPE_CHECKING:
     from emhass.machine_learning_forecaster import MLForecaster
@@ -702,6 +703,7 @@ def cop_from_tank_temperature(
     approach: float = 5.0,
     cop_bounds: tuple[float, float] = (1.0, 8.0),
     mode: str = "heat",
+    source_temperature: float | None = None,
 ) -> np.ndarray:
     """COP for a heat pump charging a tank to its *own* achieved temperature.
 
@@ -714,10 +716,13 @@ def cop_from_tank_temperature(
     """
     tank = np.asarray(tank_temperature, dtype=float)
     supply = tank - float(approach) if mode == "cool" else tank + float(approach)
+    source_temps = np.asarray(outdoor_temperature_forecast, dtype=float)
+    if source_temperature is not None:
+        source_temps = np.full_like(source_temps, float(source_temperature))
     cops = calculate_cop_heatpump(
         supply_temperature=supply,
         carnot_efficiency=carnot_efficiency,
-        outdoor_temperature_forecast=outdoor_temperature_forecast,
+        outdoor_temperature_forecast=source_temps,
         mode=mode,
     )
     return np.clip(np.asarray(cops, dtype=float), cop_bounds[0], cop_bounds[1])
@@ -767,9 +772,11 @@ def resolve_thermal_battery_cop(
     are supported:
 
         - Heat pump (default): COP is computed via the Carnot formula and varies with
-            the outdoor temperature. Requires `supply_temperature` in `hc`; uses
-            `carnot_efficiency` (default 0.4). If `sense` is set to `"cool"`, cooling
-            Carnot lift is used (`T_outdoor - T_supply`).
+            the outdoor temperature (or configured `source_temperature`). Requires
+            `supply_temperature` in `hc`; uses
+            `carnot_efficiency` (default 0.4). An optional `source_temperature` overrides
+            outdoor air only for the COP calculation. If `sense` is set to `"cool"`,
+            cooling Carnot lift is used (`T_source - T_supply`).
     - Constant-efficiency source (gas boiler, oil burner, district heating, etc.):
       `efficiency` in `hc` is used as a flat conversion factor for every timestep.
       `supply_temperature` is not required and outdoor temperature is ignored. The
@@ -780,6 +787,8 @@ def resolve_thermal_battery_cop(
     :param outdoor_temperature_forecast: Outdoor temperature forecast in degrees
         Celsius. Required in heat-pump mode. In constant-efficiency mode it is
         ignored and may be ``None`` provided ``length`` is given explicitly.
+    :param source_temperature: Optional fixed heat-pump source-side temperature in
+        degrees Celsius; overrides outdoor temperature for COP only.
     :param length: Number of timesteps in the returned array. Mandatory when
         ``outdoor_temperature_forecast`` is ``None``; otherwise truncates or
         passes through the forecast length when set, or returns the full forecast
@@ -799,6 +808,15 @@ def resolve_thermal_battery_cop(
             length = len(outdoor_temperature_forecast)
         return np.full(length, efficiency)
 
+    source_temperature = hc.get("source_temperature")
+    if source_temperature is not None and (
+        isinstance(source_temperature, bool)
+        or not isinstance(source_temperature, int | float)
+        or not np.isfinite(source_temperature)
+    ):
+        raise ValueError(
+            "thermal_battery 'source_temperature' must be a finite number of degrees Celsius"
+        )
     if outdoor_temperature_forecast is None:
         raise ValueError(
             "resolve_thermal_battery_cop in heat-pump mode requires outdoor_temperature_forecast"
@@ -808,6 +826,10 @@ def resolve_thermal_battery_cop(
     # forecast would broadcast (length,) against (len,) and raise.
     if length is not None and np.ndim(outdoor_temperature_forecast) > 0:
         outdoor_temperature_forecast = np.asarray(outdoor_temperature_forecast)[:length]
+    cop_source_temperature = outdoor_temperature_forecast
+    if source_temperature is not None:
+        source_len = length if length is not None else len(outdoor_temperature_forecast)
+        cop_source_temperature = np.full(source_len, float(source_temperature))
     sense = normalize_heat_cool_mode(
         hc.get("sense") or "heat", field_name="sense", context="thermal_battery"
     )
@@ -842,7 +864,7 @@ def resolve_thermal_battery_cop(
     cops = calculate_cop_heatpump(
         supply_temperature=supply_temperature,
         carnot_efficiency=hc.get("carnot_efficiency", 0.4),
-        outdoor_temperature_forecast=outdoor_temperature_forecast,
+        outdoor_temperature_forecast=cop_source_temperature,
         mode=sense,
     )
     return cops if length is None else cops[:length]
@@ -1170,6 +1192,18 @@ def compile_heat_topology(topology: dict) -> dict:
                     "'supply_temperature', 'heating_curve', or 'cooling_curve'"
                 )
             source_block["carnot_efficiency"] = float(src.get("carnot_efficiency", 0.4))
+            raw_source_temperature = src.get("source_temperature")
+            if raw_source_temperature is not None:
+                if (
+                    isinstance(raw_source_temperature, bool)
+                    or not isinstance(raw_source_temperature, int | float)
+                    or not np.isfinite(raw_source_temperature)
+                ):
+                    raise ValueError(
+                        f"heat_topology.sources[{src['id']}].source_temperature "
+                        "must be a finite number of degrees Celsius"
+                    )
+                source_block["source_temperature"] = float(raw_source_temperature)
         elif src_type in {"gas", "oil", "district", "constant_efficiency", "electric"}:
             if src.get("efficiency") is None:
                 raise ValueError(
@@ -1517,6 +1551,7 @@ def compile_heat_topology(topology: dict) -> dict:
         #   loss_coefficient (kW/K)  - state-dependent loss UA*(T-outdoor)
         #   thermal_inertia  (h)     - lag between heat input and temperature
         #   window_area (m2) + shgc - solar gain through glazing (offsets heating)
+        #   internal_gains_factor   - share of the load forecast released as heat inside
         # Each field must be a finite number in its physical range: a bad value
         # would otherwise pass the save and fail every optimization run.
         for _zone_key, _is_valid, _range in (
@@ -1525,6 +1560,7 @@ def compile_heat_topology(topology: dict) -> dict:
             ("thermal_inertia", lambda v: v >= 0, ">= 0 h"),
             ("window_area", lambda v: v >= 0, ">= 0 m2"),
             ("shgc", lambda v: 0 <= v <= 1, "between 0 and 1"),
+            ("internal_gains_factor", lambda v: 0 <= v <= 1, "between 0 and 1"),
         ):
             raw = s.get(_zone_key)
             if raw is None:
@@ -1608,20 +1644,33 @@ def compile_heat_topology(topology: dict) -> dict:
             raise ValueError(
                 f"heat_topology transfer flow {f.get('from')}->{f.get('to')} must connect two storage ids"
             )
-        tank_transfers.append(
-            {
-                "from": f["from"],
-                "to": f["to"],
-                "transfer_coefficient": _positive(
-                    f.get("transfer_coefficient", 1.0),
-                    f"flows[{f['from']}->{f['to']}].transfer_coefficient",
-                ),
-                "max_transfer_power": _positive(
-                    f.get("max_transfer_power", 1e6),
-                    f"flows[{f['from']}->{f['to']}].max_transfer_power",
-                ),
-            }
-        )
+        flow_path = f"flows[{f['from']}->{f['to']}]"
+        # A passive flow (a slab giving heat to the room air, a wall) always
+        # carries transfer_coefficient * (T_from - T_to), either way, with no
+        # pump to switch off and no power limit of its own.
+        passive = f.get("passive", False)
+        if not isinstance(passive, bool):
+            raise ValueError(f"{flow_path}.passive must be true or false, got {passive!r}")
+        if passive and f.get("max_transfer_power") is not None:
+            raise ValueError(
+                f"{flow_path}: max_transfer_power does not apply to a passive flow, "
+                "which carries transfer_coefficient * (T_from - T_to) at every step"
+            )
+        transfer = {
+            "from": f["from"],
+            "to": f["to"],
+            "transfer_coefficient": _positive(
+                f.get("transfer_coefficient", 1.0),
+                f"{flow_path}.transfer_coefficient",
+            ),
+            "max_transfer_power": _positive(
+                f.get("max_transfer_power", 1e6),
+                f"{flow_path}.max_transfer_power",
+            ),
+        }
+        if passive:
+            transfer["passive"] = True
+        tank_transfers.append(transfer)
 
     return {
         "number_of_deferrable_loads": num_loads,
@@ -1850,6 +1899,10 @@ def _extend_optim_conf_with_compiled_topology(
         if existing is not None:
             existing = _per_user_load_list(existing, offset)[:offset]
             optim_conf[key] = existing + [0] * (offset - len(existing)) + [0] * n_compiled
+    names = optim_conf.get("deferrable_load_names")
+    if names is not None:
+        names = _per_user_load_list(names, offset)[:offset]
+        optim_conf["deferrable_load_names"] = names + [""] * (offset - len(names) + n_compiled)
     # Runtime state for the user's loads: the appended topology loads get the
     # defaults the optimizer would assume (off, no elapsed time, no power), so
     # every array matches the final load count. An array that already covers
@@ -2746,14 +2799,14 @@ def _per_inverter_shape_fault(
     return None
 
 
-def _align_one_inverter_pv_series(
+def _align_runtime_forecast_entry(
     label: str,
     entry,
     forecast_dates: list[str],
     optimization_time_step: int,
     time_zone,
 ) -> tuple[list | None, str | None]:
-    """Check one inverter's list or mapping and return it on the forecast grid."""
+    """Check one forecast list or mapping and return it on the forecast grid."""
     horizon = len(forecast_dates)
     if isinstance(entry, dict):
         invalid = describe_invalid_forecast_value(label, entry.items())
@@ -2775,6 +2828,47 @@ def _align_one_inverter_pv_series(
     if invalid is not None:
         return None, invalid
     return entry[:horizon], None
+
+
+def _align_per_load_cost_maps(optim_conf, forecast_dates, optimization_time_step, time_zone):
+    """Resolve timestamped overrides on the shared tariff grid, leaving lists and nulls alone."""
+    key = "cost_forecast_per_deferrable_load"
+    overrides = optim_conf.get(key)
+    if not isinstance(overrides, list) or not any(isinstance(v, dict) for v in overrides):
+        return
+
+    # The association loop can share the outer list with the caller. A later
+    # MPC request must align the original timestamps, not reuse this grid.
+    aligned = overrides.copy()
+    for index, entry in enumerate(overrides):
+        if not isinstance(entry, dict):
+            continue
+        label = f"{key}[{index}]"
+        if not entry:
+            raise RuntimeParamError(f"{label} must not be an empty timestamp map")
+        # Pandas silently drops NaT and resamples the entire source span
+        # before selecting the requested grid. Bound that work even for a
+        # short MPC horizon, without changing the shared tariff pipeline.
+        try:
+            times = pd.to_datetime(list(entry), format="ISO8601", utc=True)
+            if times.hasnans:
+                raise ValueError
+            span = times.max().value - times.min().value
+        except (TypeError, ValueError, OverflowError):
+            raise RuntimeParamError(f"{label} has an invalid timestamp") from None
+        step = pd.to_timedelta(optimization_time_step, "minutes").value
+        if span >= MAX_SAVED_TIME_STEPS * step:
+            raise RuntimeParamError(f"{label} spans too many time steps")
+        try:
+            values, fault = _align_runtime_forecast_entry(
+                label, entry, forecast_dates, optimization_time_step, time_zone
+            )
+        except OverflowError:
+            raise RuntimeParamError(f"{label} has an invalid timestamp") from None
+        if fault is not None:
+            raise RuntimeParamError(f"{label} requires ISO timestamps and finite numeric prices")
+        aligned[index] = values
+    optim_conf[key] = aligned
 
 
 def validate_and_align_per_inverter_pv_forecast(
@@ -2812,7 +2906,7 @@ def validate_and_align_per_inverter_pv_forecast(
         if inverter not in pv_set:
             aligned.append([])
             continue
-        values, fault = _align_one_inverter_pv_series(
+        values, fault = _align_runtime_forecast_entry(
             f"{forecast_key}[{inverter}]",
             entry,
             forecast_dates,
@@ -2878,10 +2972,85 @@ _LOAD_PUBLISH_ID_KEYS = (
 )
 
 
-def _default_load_publish_ids(k: int, temperature_unit: str = "°C") -> dict[str, dict]:
+# Keeps every id built from a load name a usable Home Assistant entity id
+MAX_LOAD_NAME_LENGTH = 64
+_DEFAULT_LOAD_SLUG_RE = re.compile(r"deferrable(\d+)(_state)?")
+# The slugs of the per-battery and per-inverter sensors, whose number is not known here
+_RESERVED_LOAD_SLUG_RE = re.compile(
+    r"batt_forecast_battery.*"
+    r"|(pv_forecast|pv_curtailment|pv_spill|hybrid_inverter)_inverter\d+"
+)
+
+
+def load_name_slug(name: str) -> str:
+    """A load name as the object id part of an entity id: accents dropped, lowercase,
+    every run of other characters an underscore."""
+    ascii_name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
+    return re.sub(r"[^a-z0-9]+", "_", ascii_name.lower()).strip("_")
+
+
+def deferrable_load_slugs(optim_conf: dict, num_loads: int) -> list[str | None]:
+    """The entity id slug of each deferrable load from ``deferrable_load_names``, None
+    for a load without a name.
+
+    :raises ValueError: The list or a name is unusable, or two loads (or a load and
+        another EMHASS sensor) would publish to the same entity. The message gives load
+        positions and never a name.
+    """
+    names = optim_conf.get("deferrable_load_names")
+    if names is None:
+        return [None] * num_loads
+    if not isinstance(names, list):
+        raise ValueError("deferrable_load_names must be a list with one name per load")
+    slugs: list[str | None] = [None] * num_loads
+    for k, name in enumerate(names[:num_loads]):
+        if name is None or (isinstance(name, str) and not name.strip()):
+            continue
+        if not isinstance(name, str) or len(name) > MAX_LOAD_NAME_LENGTH:
+            raise ValueError(
+                f"deferrable_load_names: the name of load {k} must be a text of at most "
+                f"{MAX_LOAD_NAME_LENGTH} characters"
+            )
+        slug = load_name_slug(name)
+        if not slug:
+            raise ValueError(f"deferrable_load_names: the name of load {k} has no letter or digit")
+        match = _DEFAULT_LOAD_SLUG_RE.fullmatch(slug)
+        if match and slug != f"deferrable{k}":
+            raise ValueError(
+                f"deferrable_load_names: the name of load {k} is reserved for the default "
+                "name of another load"
+            )
+        slugs[k] = slug
+    # The ids the built-in sensors and the loads before this one publish to
+    taken = {
+        "sensor.p_pv_forecast",
+        "sensor.p_load_forecast",
+        "sensor.p_load_forecast_custom_model",
+        "sensor.p_pv_curtailment",
+        "sensor.p_hybrid_inverter",
+        "sensor.p_batt_forecast",
+        "sensor.p_grid_forecast",
+    }
+    for k, slug in enumerate(slugs):
+        if slug is None:
+            continue
+        ids = {entry["entity_id"] for entry in _default_load_publish_ids(k, slug=slug).values()}
+        if ids & taken or _RESERVED_LOAD_SLUG_RE.fullmatch(slug):
+            raise ValueError(
+                f"deferrable_load_names: the name of load {k} gives the same sensor as "
+                "another load or another EMHASS sensor"
+            )
+        taken |= ids
+    return slugs
+
+
+def _default_load_publish_ids(
+    k: int, temperature_unit: str = "°C", slug: str | None = None, name: str | None = None
+) -> dict[str, dict]:
     """Default Home Assistant entities for deferrable load ``k``, keyed by the
-    passed_data id list each belongs to."""
-    return {
+    passed_data id list each belongs to. A named load (``slug`` from
+    deferrable_load_slugs) takes its name in place of its position."""
+    ids = {
         "custom_deferrable_forecast_id": {
             "entity_id": f"sensor.p_deferrable{k}",
             "device_class": "power",
@@ -2907,6 +3076,56 @@ def _default_load_publish_ids(k: int, temperature_unit: str = "°C") -> dict[str
             "friendly_name": f"Heating demand {k}",
         },
     }
+    if slug is None:
+        return ids
+    label = name.strip() if name else slug
+    for key, entity_id, friendly_name in (
+        ("custom_deferrable_forecast_id", f"sensor.p_{slug}", label),
+        ("custom_deferrable_state_id", f"sensor.p_{slug}_state", f"{label} Command"),
+        (
+            "custom_predicted_temperature_id",
+            f"sensor.temp_predicted_{slug}",
+            f"Predicted temperature {label}",
+        ),
+        ("custom_heating_demand_id", f"sensor.heating_demand_{slug}", f"Heating demand {label}"),
+    ):
+        ids[key].update(entity_id=entity_id, friendly_name=friendly_name)
+    return ids
+
+
+def deferrable_load_name_faults(request: dict, defaults: dict) -> list[str]:
+    """The faults of a configuration save's ``deferrable_load_names``."""
+    if request.get("deferrable_load_names") is None:
+        return []
+    count = request.get("number_of_deferrable_loads", request.get("num_def_loads"))
+    if count is None:
+        count = defaults.get("number_of_deferrable_loads")
+    count = _exact_whole(count)
+    if count is None or not 0 <= count <= MAX_DEFERRABLE_LOADS:
+        return []  # the count has its own fault
+    try:
+        deferrable_load_slugs(request, count)
+    except ValueError as exc:
+        return [str(exc)]
+    return []
+
+
+def _apply_load_names(
+    passed_data: dict, optim_conf: dict, runtimeparams: dict, temperature_unit: str
+) -> None:
+    """Give the named loads their default ids; an id list the request sends is kept."""
+    num_loads = int(optim_conf.get("number_of_deferrable_loads") or 0)
+    slugs = deferrable_load_slugs(optim_conf, num_loads)
+    for k, slug in enumerate(slugs):
+        if slug is None:
+            continue
+        named = _default_load_publish_ids(
+            k, temperature_unit, slug, optim_conf["deferrable_load_names"][k]
+        )
+        for key in _LOAD_PUBLISH_ID_KEYS:
+            ids = passed_data.get(key)
+            if key not in runtimeparams and isinstance(ids, list) and k < len(ids):
+                ids[k] = named[key]
 
 
 async def treat_runtimeparams(
@@ -3845,6 +4064,10 @@ async def treat_runtimeparams(
                     type(tanks).__name__,
                 )
                 _restore_configured_shared_tanks(params, configured_shared_tanks)
+
+        _align_per_load_cost_maps(
+            params["optim_conf"], forecast_dates, optimization_time_step, time_zone
+        )
 
         # Treat passed forecast data lists. When an external P10
         # companion is supplied, P50/P10 are validated and aligned together below
@@ -4830,6 +5053,16 @@ async def treat_runtimeparams(
     check_deferrable_load_groups(
         optim_conf, plant_conf, config_file=False, error_cls=RuntimeParamError, logger=logger
     )
+    # Named loads publish under their name. A bad name stops the actions that would
+    # publish or plan with it; the others keep the numbered ids.
+    try:
+        _apply_load_names(
+            params["passed_data"], optim_conf, runtimeparams or {}, default_temperature_unit
+        )
+    except ValueError as exc:
+        if optimizing or set_type == "publish-data":
+            raise RuntimeParamError(str(exc)) from None
+        logger.warning("%s", exc)
 
     # Serialize the final params
     params = orjson.dumps(params, default=str).decode()
@@ -5177,6 +5410,11 @@ def _add_pv_quantile_traces(
         )
 
 
+def _load_method_label(conf: dict) -> str:
+    method = conf.get("effective_load_forecast_method") or conf.get("load_forecast_method")
+    return {"naive": "Naive", "mlforecaster": "ML Forecaster"}.get(str(method), str(method or ""))
+
+
 def _build_forecast_method_badges(
     has_pv: bool,
     has_load: bool,
@@ -5207,7 +5445,7 @@ def _build_forecast_method_badges(
     if has_load and conf.get("load_forecast_method"):
         badge_items.append(
             f'<span class="method-badge method-load">Load Forecast Method: '
-            f"<strong>{html.escape(str(conf['load_forecast_method']))}</strong></span>"
+            f"<strong>{html.escape(_load_method_label(conf))}</strong></span>"
         )
     if conf.get("costfun"):
         badge_items.append(
@@ -5664,7 +5902,7 @@ def _build_load_effectiveness_figure(df: pd.DataFrame, ui_meta: dict) -> str | N
         return None
 
     optim_conf = ui_meta.get("optim_conf") or {}
-    method = str(optim_conf.get("load_forecast_method") or "configured")
+    method = _load_method_label(optim_conf) or "configured"
     hist_raw = ui_meta.get("load_history_series")
 
     fig = go.Figure()
@@ -6870,12 +7108,29 @@ def _parse_thermal_time_window(
     return False, end_utc - pd.Timedelta(hours=lookback_hours), end_utc
 
 
-def _parse_thermal_entities(rt: dict, load_index: int) -> dict[str, str]:
+def _calibration_load_slug(optim_conf: dict, load_index: int) -> str | None:
+    """The slug of the load a calibration reads, None without a usable name."""
+    names = optim_conf.get("deferrable_load_names")
+    # The index comes from the request: it sizes the list below, so bound it first
+    if not isinstance(names, list) or not 0 <= load_index < len(names):
+        return None
+    try:
+        slugs = deferrable_load_slugs(optim_conf, load_index + 1)
+    except ValueError:
+        return None
+    return slugs[load_index]
+
+
+def _parse_thermal_entities(
+    rt: dict, load_index: int, load_slug: str | None = None
+) -> dict[str, str]:
     """Resolve Home Assistant / InfluxDB entity IDs for thermal calibration."""
     return {
         "entity_t_in": str(rt.get("entity_t_in") or "sensor.temp_air_in").strip(),
         "entity_t_out": str(rt.get("entity_t_out") or "sensor.outdoor_temperature").strip(),
-        "entity_power": str(rt.get("entity_power") or f"sensor.p_deferrable{load_index}").strip(),
+        "entity_power": str(
+            rt.get("entity_power") or f"sensor.p_{load_slug or f'deferrable{load_index}'}"
+        ).strip(),
         "entity_t_pred": str(
             rt.get("entity_t_pred") or f"sensor.temp_predicted_{load_index}_proxy"
         ).strip(),
@@ -6973,7 +7228,7 @@ def _parse_thermal_calibration_config(
         "has_explicit_window": has_explicit_window,
         "start_utc": start_utc,
         "end_utc": end_utc,
-        **_parse_thermal_entities(rt, load_index),
+        **_parse_thermal_entities(rt, load_index, _calibration_load_slug(optim_conf, load_index)),
     }
 
 
@@ -9034,7 +9289,8 @@ async def build_params(
 # runtime override may have replaced one of these arrays with a raw,
 # potentially short, value (the per-battery arrays already get an equivalent
 # pass via check_batt_params, #610).
-DEF_LOAD_ARRAY_PARAMS: dict[str, bool | int | float] = {
+DEF_LOAD_ARRAY_PARAMS: dict[str, bool | int | float | str] = {
+    "deferrable_load_names": "",
     "start_timesteps_of_each_deferrable_load": 0,
     "end_timesteps_of_each_deferrable_load": 0,
     "set_deferrable_load_single_constant": False,
@@ -9282,6 +9538,7 @@ BATT_ARRAY_PARAMS_PLANT_CONF: dict[str, bool | int | float] = {
     "battery_discharge_power_max": 1000,
     "battery_charge_power_max": 1000,
     "battery_self_discharge_power": 0,
+    "battery_active_power_loss": 0,
     "battery_discharge_efficiency": 0.95,
     "battery_charge_efficiency": 0.95,
     "battery_nominal_energy_capacity": 5000,
@@ -10565,6 +10822,12 @@ def stored_config_faults(
             )
     current_shape = None if current is None else config_shape(current, None, current_compiled)
     faults += save_shape_faults(config_shape(stored, None, compiled), current_shape)
+    # The names, over the loads a run has: a topology in replace mode brings its own
+    # count, one that extends leaves the added loads unnamed
+    named = stored
+    if compiled is not None and not stored["heat_topology"].get("extend_deferrable_loads"):
+        named = {**stored, "number_of_deferrable_loads": len(compiled["def_load_config"])}
+    faults += deferrable_load_name_faults(named, {})
     return faults
 
 
@@ -11444,6 +11707,7 @@ def config_value_faults(
             faults.append(str(exc))
     # The settings that size a run, held to the bounds a request is held to
     faults += bounded_value_faults(config, defaults, unchanged=current)
+    faults += schedule_faults(config)
     grid_fault = _grid_fault(config, defaults or {}, current)
     if grid_fault is not None:
         faults.append(grid_fault)
