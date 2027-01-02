@@ -168,6 +168,36 @@ def test_progress_is_called_at_start_end_and_finish():
 
 
 @pytest.mark.parametrize(
+    "values, stall, added, gap_tol, reason, iterations",
+    [
+        ((100, 99.99999, 99.99998), 2, 1, -1.0, "stalled", 3),  # within tolerance: flat
+        ((100, 99.9998, 99.9996, 99.9994, 99.9992), 2, 1, -1.0, "iteration cap", 5),
+        ((100, 100, 99, 99, 99), 2, 1, -1.0, "stalled", 5),  # a fall resets the count
+        ((100, 100, 100, 100, 100), 0, 1, -1.0, "iteration cap", 5),  # 0: no limit
+        ((100,), 2, 0, -1.0, "no new proposals", 1),
+        ((100,), 2, 0, 2.0, "converged", 1),  # checked before "no new proposals"
+    ],
+)
+def test_why_the_pricing_loop_stops(values, stall, added, gap_tol, reason, iterations):
+    co = _coordinator(Stub("a"))
+    solve, left = co.solve_master, iter(values)
+
+    def falling_master(**kwargs):
+        # the solve after the loop repeats the last value
+        return (next(left, values[-1]), *solve(**kwargs)[1:])
+
+    def no_bound(points, priced, best_lb, center):
+        return added, 0.0, center
+
+    with (
+        mock.patch.object(co, "solve_master", falling_master),
+        mock.patch.object(co, "_price_round", no_bound),
+    ):
+        res = co.run(max_iter=5, gap_tol=gap_tol, stall=stall, heuristic_columns=False)
+    assert (res.stop_reason, res.iterations) == (reason, iterations)
+
+
+@pytest.mark.parametrize(
     "options, pool, smoothing",
     [({}, "active", 0.5), ({"pool": "full", "smoothing": 0.0}, "full", 0.0)],
 )
