@@ -1565,7 +1565,7 @@ def test_an_export_to_csv_called_as_the_web_server_calls_it_is_written(tmp_path)
         config = await utils.build_config(conf, logger, conf["defaults_path"])
         _, secrets = await utils.build_secrets(conf, logger, no_response=True)
         params = await utils.build_params(conf, secrets, config, logger)
-        with patch.object(command_line, "RetrieveHass", lambda *a, **k: fake["rh"]):
+        with patch.object(command_line, "RetrieveHass", return_value=fake["rh"]):
             return await command_line.export_influxdb_to_csv(
                 None,
                 logger,

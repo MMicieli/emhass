@@ -201,7 +201,7 @@ class TestIsolation(unittest.IsolatedAsyncioTestCase):
         inside, outside = consumer(), consumer()
         original = (aiohttp.ClientSession, aiohttp.TCPConnector)
         async with HttpTestServer(http=("plain.test",)) as server:
-            with self.assertRaises(RuntimeError):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
                 with server.intercept(inside):
                     self.assertIsNot(inside.aiohttp, aiohttp)
                     self.assertIs(outside.aiohttp, aiohttp)

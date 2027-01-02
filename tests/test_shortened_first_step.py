@@ -222,8 +222,9 @@ def test_running_semi_cont_load_keeps_its_level(first_step, hours, expected):
 )
 def test_refusals(first_step, optim, plant, kwargs, match):
     pv, load, data = make_scenario([500] * 6)
+    optimizer = build_optimization(optim, plant)
     with pytest.raises(utils.RuntimeParamError, match=match):
-        build_optimization(optim, plant).perform_naive_mpc_optim(
+        optimizer.perform_naive_mpc_optim(
             data, pv, load, len(data), first_time_step_effective_time=first_step, **kwargs
         )
 

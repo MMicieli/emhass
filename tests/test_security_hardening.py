@@ -706,13 +706,9 @@ class TestRequestChecks(unittest.IsolatedAsyncioTestCase):
             "legacy_config_path": pathlib.Path("/tmp/emhass/legacy.yaml"),
             "root_path": pathlib.Path("/tmp/emhass/root"),
         }
-        self.original_conf = web_server.emhass_conf.copy()
-        web_server.emhass_conf = self.mock_conf
-        self.original_handlers = web_server.app.logger.handlers[:]
-
-    async def asyncTearDown(self):
-        web_server.emhass_conf = self.original_conf
-        web_server.app.logger.handlers = self.original_handlers
+        self.enterContext(patch.object(web_server, "emhass_conf", self.mock_conf))
+        logger = web_server.app.logger
+        self.enterContext(patch.object(logger, "handlers", logger.handlers[:]))
 
     @patch("emhass.web_server.export_influxdb_to_csv", new_callable=AsyncMock)
     @patch("emhass.web_server._load_params_and_runtime", new_callable=AsyncMock)
