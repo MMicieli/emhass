@@ -1625,10 +1625,13 @@ class TestNoRestartByRequestCount(unittest.TestCase):
 
     def test_the_uvicorn_worker_gets_a_limit_it_never_reaches(self):
         try:  # gunicorn cannot be imported on Windows
+            from gunicorn.arbiter import Arbiter  # noqa: F401
             from gunicorn.config import Config
-            from uvicorn.workers import UvicornWorker
         except ImportError as exc:
             self.skipTest(f"gunicorn is not importable here: {exc}")
+        # not part of the skip: the container starts with this worker class
+        from uvicorn.workers import UvicornWorker
+
         with patch.dict(os.environ):
             os.environ.pop("MAX_REQUESTS", None)
             conf = runpy.run_path(str(GUNICORN_CONF))
@@ -1642,11 +1645,14 @@ class TestNoRestartByRequestCount(unittest.TestCase):
             cfg = Config()
             cfg.set("max_requests", conf["max_requests"])
             cfg.set("max_requests_jitter", conf["max_requests_jitter"])
+            cfg.set("forwarded_allow_ips", conf["forwarded_allow_ips"])
             cfg.set("worker_tmp_dir", tmp)
             worker = UvicornWorker(1, os.getpid(), [], None, 30, cfg, cfg.logger_class(cfg))
             try:
                 # uvicorn stops a worker once its request count reaches this
                 self.assertEqual(worker.config.limit_max_requests, sys.maxsize)
+                # the worker must hand the empty trust list on, not leave uvicorn's default
+                self.assertEqual(worker.config.forwarded_allow_ips, [])
             finally:
                 worker.tmp.close()
 
