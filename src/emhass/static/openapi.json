@@ -1012,7 +1012,7 @@
               }
             ],
             "title": "Sensor battery state of charge",
-            "description": "The name of the measured battery state of charge sensor in percent from Home Assistant, used by battery self-identification. Only retrieved when set_use_battery_identification is true. For example: ‘sensor.battery_state_of_charge’. With number_of_batteries > 1, provide a list of exactly number_of_batteries entity ids, one per battery, index-matched to the battery config lists; a single sensor is never broadcast to more than one battery."
+            "description": "The name of the measured battery state of charge sensor in percent from Home Assistant, used by the scheduled MPC runs (scheduler_mpc_interval) and by battery self-identification. Its history is only retrieved when set_use_battery_identification is true. For example: ‘sensor.battery_state_of_charge’. With number_of_batteries > 1, provide a list of exactly number_of_batteries entity ids, one per battery, index-matched to the battery config lists; a single sensor is never broadcast to more than one battery."
           },
           "sensor_power_load_no_var_loads": {
             "type": "string",
@@ -1153,6 +1153,27 @@
             "default": false,
             "title": "Continually publish optimization results",
             "description": "set to True to save entities to .json after an optimization run. Then automatically republish the saved entities (with updated current state value) every freq minutes. entity data saved to data_path/entities."
+          },
+          "scheduler_enabled": {
+            "type": "boolean",
+            "default": false,
+            "title": "Enable the built-in scheduler",
+            "description": "Let EMHASS start its own optimizations and publish each result, so no Home Assistant automation or rest_command is needed. Off by default. Turn on continual_publish as well to keep the published values up to date between runs."
+          },
+          "scheduler_dayahead_time": {
+            "type": "string",
+            "default": "05:30",
+            "title": "Day-ahead optimization time",
+            "description": "The local time (HH:MM, in your configured time zone) at which the scheduler runs the day-ahead optimization once a day. Leave it empty for no scheduled day-ahead run. A run missed while EMHASS was not running is not made up for."
+          },
+          "scheduler_mpc_interval": {
+            "type": "integer",
+            "default": 0,
+            "minimum": 0,
+            "maximum": 1440,
+            "title": "MPC optimization interval",
+            "x-unit": "min",
+            "description": "The scheduler runs the MPC optimization every this many minutes, for example every 30 minutes at :00 and :30. 0 (the default) means no scheduled MPC run. The run covers the whole forecast window. With a battery, sensor_battery_state_of_charge must name its sensor, or the run is skipped. (unit: min)"
           },
           "publish_horizon_attributes": {
             "type": "boolean",
@@ -1757,6 +1778,15 @@
             "x-unit": "count",
             "description": "Define the number of deferrable loads (appliances to shift) to consider. Defaults to 2. At most 100. Each load and each battery in use counts against a budget of 100000 in all: (deferrable loads + batteries in use) x the time steps of one solve (prediction_horizon for naive-mpc-optim, else delta_forecast_daily x 1440 / optimization_time_step), on a request and on a save. A request that gives no more than the saved configuration gives over its own forecast grid is judged as the saved configuration is (warned, and refused over four times the budget); a naive-mpc-optim horizon is measured against that grid too. Per-load numbers (powers, hours, time steps, startup penalty, max cost, startups) must be finite and at most 1e15 in size, the powers not negative, the time steps and startups whole; each entry of the per-load flags true or false, or 1 or 0 (a request may also give the text true or false); a per-load number may not be true or false. A save that breaks one gets a 400 naming the key; a value saved before and sent back unchanged is kept. (unit: count)"
           },
+          "deferrable_load_names": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "default": ""
+            },
+            "title": "Deferrable load name",
+            "description": "Optional name for each deferrable load. A load named Boiler publishes sensor.p_boiler instead of sensor.p_deferrable<N> (also sensor.p_boiler_state, sensor.temp_predicted_boiler and sensor.heating_demand_boiler). Leave empty to keep the numbered sensors. Names are lowercased, and spaces and special characters become underscores. Two loads cannot give the same sensor name."
+          },
           "nominal_power_of_deferrable_loads": {
             "type": "array",
             "items": {
@@ -2081,6 +2111,23 @@
             "title": "Battery self-discharge power",
             "x-unit": "W",
             "description": "Constant battery-side DC power lost to self-discharge in Watts. Defaults to 0 (disabled). The optimizer accounts for this drain in the battery state of charge, stops drawing when stored energy reaches 0 Wh, and recharges to respect the minimum state of charge when it can. With number_of_batteries > 1, accepts a scalar (broadcast to every battery) or a list of exactly number_of_batteries entries. (unit: W)"
+          },
+          "battery_active_power_loss": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "number",
+                  "default": 0
+                }
+              }
+            ],
+            "title": "Battery active power loss",
+            "x-unit": "W",
+            "description": "Fixed power lost in Watts while the battery charges or discharges, whatever the power (the draw of its DC/DC stage and BMS while they run). Paid only in timesteps where the battery moves, so the optimizer avoids long low-power battery use. Defaults to 0 (disabled). Taken from the DC side of the inverter the battery is on, or from the AC balance with a single non-hybrid inverter. Adds one binary variable per timestep per battery. With number_of_batteries > 1, accepts a scalar (broadcast to every battery) or a list of exactly number_of_batteries entries. (unit: W)"
           },
           "battery_charge_power_derating": {
             "type": "array",
