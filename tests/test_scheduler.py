@@ -433,6 +433,6 @@ def test_stopping_after_another_event_loop_started_the_scheduler(server, monkeyp
         return t
 
     foreign = asyncio.run(make_foreign_task())
-    web_server._scheduler_task = foreign
+    monkeypatch.setattr(web_server, "_scheduler_task", foreign)
     asyncio.run(web_server.after_serving())
     assert web_server._scheduler_task is None

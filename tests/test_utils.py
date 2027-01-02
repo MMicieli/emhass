@@ -6980,8 +6980,10 @@ class TestCompileHeatTopology(unittest.TestCase):
 
     def test_fixed_supply_hp_profile_rejects_bad_values(self):
         for bad in ([], [30, "35"], [30, True], [30, float("nan")], [[30, 35]]):
-            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "supply_temperature"):
-                utils.compile_heat_topology(self._fixed_supply_topology(bad))
+            with self.subTest(bad=bad):
+                topology = self._fixed_supply_topology(bad)
+                with self.assertRaisesRegex(ValueError, "supply_temperature"):
+                    utils.compile_heat_topology(topology)
 
     def test_fixed_supply_hp_profile_warning_uses_the_peak(self):
         """The fixed-supply ceiling warning compares the storage maximum with the
@@ -7625,8 +7627,10 @@ class TestCompileHeatTopology(unittest.TestCase):
             {"passive": 1},
             {"passive": True, "max_transfer_power": 3000},
         ):
-            with self.subTest(bad=bad), self.assertRaises(ValueError):
-                utils.compile_heat_topology(topo(bad))
+            with self.subTest(bad=bad):
+                topology = topo(bad)
+                with self.assertRaises(ValueError):
+                    utils.compile_heat_topology(topology)
 
     def test_unknown_source_type_error_includes_id_and_index(self):
         """The error for an unrecognised source type must include both the

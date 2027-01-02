@@ -81,7 +81,8 @@ def test_candidate_key_deduplication_and_irr_high_rate_expansion():
 
     # High-return IRR (> +200%) expands upper bracket instead of returning None
     high_irr = techno_economic._solve_irr(np.array([-100.0, 450.0, 450.0]))
-    assert high_irr is not None and high_irr > 350.0
+    assert high_irr is not None
+    assert high_irr > 350.0
 
     # Cash flows outside supported IRR domain or non-positive returns still return None
     assert techno_economic._solve_irr(np.array([-1000.0, 1.0, 1.0])) is None
